@@ -1,6 +1,15 @@
 # Djinn on the TI-Nspire
 
-The same engine as `firmware/game.h`, as a Lua program for the TI-Nspire CX / CX II (API level 2.0), with the genie, the night sky and the lamp drawn on screen.
+The same engine as `firmware/game.h`, as a Lua program for the TI-Nspire CX / CX II (API level 2.0).
+
+The djinn is a shapeshifting blob, and the screen shows what it's thinking, all read off the live posterior:
+
+- **The pile**: one little blob for every half bit of uncertainty left (22 at the start). An answer that halves the possibilities pops two off the top; answers that undo its progress drop some back on.
+- **"~N things left"**: the posterior's perplexity, how many equally likely things it is still worth, with a cold-to-hot meter beside it. The djinn itself warms from blue to orange as it closes in.
+- **"÷4"**: how much the last answer cut the possibilities by (or "×3" in pink when they grew back).
+- **Reactions**: it jumps with "!!" when an answer knocks out its favourites, says "Oh!" to answers it gave under 20% odds, and bounces when one answer narrows things four-fold.
+- **Shapes**: a soft square while it asks, a cloud while it thinks, a peak when surprised, a diamond when it guesses, round when it wins, a puddle when it loses.
+- **The end screen**: a bar per move showing how fast it narrowed things down.
 
 - `djinn.lua` -- the program: engine and UI, with a `--@DATA@--` placeholder for the data
 - `build.py` -- fills in the data from `firmware/matrix.h` and writes `build/djinn.lua`

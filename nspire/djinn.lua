@@ -213,21 +213,18 @@ if not platform.window then return end  -- loaded by a desktop test, not on the 
 ------------------------------------------------------------------------------- the djinn
 
 local ms = timer.getMilliSecCounter
-local sin, cos, pi, abs = math.sin, math.cos, math.pi, math.abs
+local sin, cos, pi, abs, max, sqrt = math.sin, math.cos, math.pi, math.abs, math.max, math.sqrt
 local start_ms = ms()
 
 local state = "title"      -- title, thinking, question, guess, won, lost
-local current_q, current_guess, note, conf, think_ms = nil, nil, nil, 0, nil
+local current_q, current_guess, conf = nil, nil, 0
+local note, note_color             -- a line above the next question
 local search, think_started, think_done
-local mood, mood_until = nil, 0  -- a passing reaction: "surprised" or "shrug"
 local state_since = 0
-
-local stars = {}
-math.randomseed(17)
-for i = 1, 30 do
-    stars[i] = {x = math.random(0, 318), y = math.random(0, 150), phase = math.random() * 6.28,
-                speed = 1 + math.random() * 2, big = math.random() < 0.2}
-end
+local neff, trail = N, {}          -- how many equally likely things the posterior is worth, after each move
+local counter = {from = N, to = N, t0 = -10}
+local mood, popup                  -- a passing reaction, and the "÷4" that floats off the pile
+local said_close = false
 
 local function now() return (ms() - start_ms) / 1000 end
 
@@ -235,7 +232,40 @@ local function set_state(s)
     state, state_since = s, now()
 end
 
--- drawing helpers ---------------------------------------------------------------------
+-- the posterior, for the screen ----------------------------------------------------------
+
+-- Its total weight (the leader's is 1) and its perplexity: how many equally likely things it is worth.
+local function spread()
+    local best = scores[top_object()]
+    local total, s = 0, 0
+    for o = 1, N do
+        local gap = best - scores[o]
+        if not eliminated[o] and gap < SPAN then
+            local x = exp(-gap)
+            total, s = total + x, s + x * gap
+        end
+    end
+    return total, exp(log(total) + s / total)
+end
+
+-- How likely the djinn thinks a yes to question q is.
+local function predict(q)
+    local best = scores[top_object()]
+    local total, yes = 0, 0
+    for o = 1, N do
+        local gap = best - scores[o]
+        if not eliminated[o] and gap < SPAN then
+            local x, col = exp(-gap), decoded[o]
+            total, yes = total + x, yes + x * P[col and col[q] or byte(COLS[o], q)]
+        end
+    end
+    return yes / total
+end
+
+-- 0 while every object is equally likely, 1 once only one is left.
+local function closeness(n) return 1 - log(max(n, 1)) / log(N) end
+
+-- drawing helpers -------------------------------------------------------------------------
 
 local function color(gc, c) gc:setColorRGB(c[1], c[2], c[3]) end
 
@@ -257,202 +287,262 @@ local function sparkle(gc, x, y, size)
                     x, y + size, x - size * 0.28, y + size * 0.28, x - size, y, x - size * 0.28, y - size * 0.28})
 end
 
+-- A pill from its centre, length, radius and tilt (radians clockwise from upright).
+local function pill(gc, x, y, len, r, a)
+    local l = max(0, len / 2 - r)
+    local dx, dy, px, py = sin(a) * l, -cos(a) * l, cos(a) * r, sin(a) * r
+    disc(gc, x + dx, y + dy, r)
+    disc(gc, x - dx, y - dy, r)
+    if l > 0 then
+        gc:fillPolygon({x + dx + px, y + dy + py, x - dx + px, y - dy + py,
+                        x - dx - px, y - dy - py, x + dx - px, y + dy - py})
+    end
+end
+
 local function lerp(a, b, s) return a + (b - a) * s end
 
-local SKY_TOP, SKY_BOTTOM = {16, 14, 44}, {64, 36, 98}
-local GOLD, GOLD_DARK, GOLD_LIGHT = {242, 198, 86}, {190, 138, 44}, {255, 236, 160}
-local BODY, BODY_SHADE, FACE = {70, 182, 202}, {48, 146, 174}, {112, 210, 224}
-local VEST, HAIR, CHEEK = {126, 64, 156}, {38, 28, 62}, {246, 140, 172}
-local INK, PALE, PAPER = {46, 32, 82}, {196, 184, 236}, {250, 247, 255}
+local function mix(a, b, s) return {lerp(a[1], b[1], s), lerp(a[2], b[2], s), lerp(a[3], b[3], s)} end
 
-local BANDS = 14
+local BG, SHADOW, TRACK, FLOOR = {243, 244, 246}, {224, 227, 233}, {225, 228, 234}, {232, 234, 238}
+local INK, SUB, WHITE = {28, 30, 38}, {130, 136, 150}, {255, 255, 255}
+local BLUE, PURPLE, PINK, ORANGE = {17, 133, 254}, {149, 92, 255}, {255, 51, 153}, {255, 102, 0}
+local AMBER, TEAL, BROWN, GRAY, BLACK = {255, 153, 0}, {0, 187, 167}, {151, 107, 65}, {119, 119, 119}, {0, 0, 0}
+local KIN = {ORANGE, AMBER, TEAL, PURPLE, BLUE, PINK, BROWN, GRAY, BLACK}
+local HEAT = {BLUE, PURPLE, PINK, ORANGE}  -- the djinn's colour, from cold to hot
 
-local function sky_color(gc, i)
-    local s = i / (BANDS - 1)
-    gc:setColorRGB(lerp(SKY_TOP[1], SKY_BOTTOM[1], s), lerp(SKY_TOP[2], SKY_BOTTOM[2], s),
-                   lerp(SKY_TOP[3], SKY_BOTTOM[3], s))
+local function heat(c)
+    c = min(1, max(0, c)) * (#HEAT - 1)
+    local i = min(#HEAT - 2, floor(c))
+    return mix(HEAT[i + 1], HEAT[i + 2], c - i)
 end
 
-local function sky(gc, w, h, t)
-    for i = 0, BANDS - 1 do
-        sky_color(gc, i)
-        gc:fillRect(0, floor(h * i / BANDS), w, floor(h / BANDS) + 1)
-    end
-    for _, st in ipairs(stars) do
-        local b = 150 + 100 * sin(t * st.speed + st.phase)
-        gc:setColorRGB(b, b, min(255, b + 40))
-        if st.big and b > 200 then
-            sparkle(gc, st.x, st.y, 3)
-        else
-            gc:fillRect(st.x, st.y, 1, 1)
+-- The "~N things left" counter rolls from one value to the next.
+local function counted()
+    local s = min(1, (now() - counter.t0) / 0.8)
+    return counter.from * (counter.to / counter.from) ^ (1 - (1 - s) ^ 3)
+end
+
+local function count_to(n) counter = {from = counted(), to = n, t0 = now()} end
+
+-- the pile ----------------------------------------------------------------------------------
+
+-- One little blob for every half bit of uncertainty left: 22 to start, and an answer that halves
+-- the possibilities knocks two off the top. Surprises put some back.
+local SHAPES = {
+    function() return 1 end,                                               -- round
+    function(a) return 0.95 / (cos(a) ^ 4 + sin(a) ^ 4) ^ 0.25 end,        -- squarish
+    function(a) return 1 + 0.2 * cos(3 * a) end,                           -- triangle
+    function(a) return 1 + 0.1 * cos(5 * a) end,                           -- cloud
+    function(a) return 1 / sqrt((cos(a) / 1.2) ^ 2 + (sin(a) / 0.82) ^ 2) end,  -- egg
+}
+local SLOTS = {}
+do
+    math.randomseed(11)
+    for row, count in ipairs({8, 7, 5, 2}) do
+        for j = 1, count do
+            local s, rot, f = 4.6 + math.random() * 1.5, math.random() * 2 * pi, SHAPES[math.random(#SHAPES)]
+            local poly = {}
+            for k = 0, 11 do
+                local a = k * pi / 6
+                local r = s * f(a - rot)
+                poly[2 * k + 1], poly[2 * k + 2] = cos(a) * r, sin(a) * r
+            end
+            SLOTS[#SLOTS + 1] = {x = (8 - count) * 5.5 + (j - 1) * 11 + math.random(-8, 8) / 10,
+                                 y = -(row - 1) * 9 + math.random(-8, 8) / 10, s = s, poly = poly,
+                                 color = KIN[(#SLOTS * 4 + math.random(0, 1)) % #KIN + 1],
+                                 look = math.random(-10, 10) / 10, blink = math.random() * 5}
         end
     end
 end
 
-local function moon(gc, x, y, h)
-    gc:setColorRGB(250, 236, 170)
-    disc(gc, x, y, 11)
-    sky_color(gc, floor((y - 3) / (h / BANDS)))       -- the bite, in the sky's colour behind it
-    disc(gc, x + 5, y - 3, 10)
+local pile = {n = 0, born = {}, gone = {}, changed = -10}
+
+local function pile_size(n)
+    return min(#SLOTS, max(1, floor(log(max(n, 1)) / log(2) * 2 + 0.5)))
 end
 
-local function lamp(gc, x, y)
-    gc:setColorRGB(22, 14, 40)
-    oval(gc, x + 4, y + 13, 30, 4)                      -- shadow
-    color(gc, GOLD_DARK)
-    oval(gc, x, y + 9, 12, 4)                           -- foot
-    gc:setPen("thick", "smooth")
-    gc:drawArc(x - 31, y - 8, 18, 14, 90, 180)          -- handle
-    gc:setPen("thin", "smooth")
-    color(gc, GOLD)
-    gc:fillPolygon({x + 16, y - 3, x + 36, y - 12, x + 40, y - 11, x + 20, y + 5})  -- spout
-    oval(gc, x, y, 24, 9)                               -- body
-    color(gc, GOLD_DARK)
-    oval(gc, x - 2, y - 8, 10, 3)                       -- lid
-    color(gc, GOLD)
-    disc(gc, x - 2, y - 12, 3)                          -- knob
-    color(gc, GOLD_LIGHT)
-    oval(gc, x - 9, y - 3, 7, 2)                        -- shine
+-- Blobs leave from the top of the pile and land back on it, one after another.
+local function set_pile(n, gap)
+    local t = now()
+    gap = gap or 0.05
+    if n < pile.n then
+        for i = pile.n, n + 1, -1 do pile.gone[i], pile.born[i] = t + (pile.n - i) * gap, nil end
+    elseif n > pile.n then
+        for i = pile.n + 1, n do pile.born[i], pile.gone[i] = t + (i - pile.n - 1) * gap, nil end
+    end
+    if n ~= pile.n then pile.changed = t end
+    pile.n = n
 end
 
--- Smoke curling from the lamp's spout up into the djinn's tail.
-local function smoke(gc, x0, y0, x1, y1, t)
-    local n = 14
-    for k = 0, n do
-        local s = k / n
-        local cx = lerp(lerp(x0, x0 + 14, s), lerp(x0 + 14, x1, s), s) + sin(t * 3 + s * 7) * 4 * (1 - s)
-        local cy = lerp(lerp(y0, y0 - 6, s), lerp(y0 - 6, y1, s), s)
-        gc:setColorRGB(lerp(176, BODY[1], s), lerp(150, BODY[2], s), lerp(226, BODY[3], s))
-        disc(gc, cx, cy, 2 + 9 * s)
+local function mini(gc, x, y, sl, k, t)
+    local p, pts = sl.poly, {}
+    for i = 1, 24, 2 do pts[i], pts[i + 1] = x + p[i] * k, y + p[i + 1] * k end
+    color(gc, sl.color)
+    gc:fillPolygon(pts)
+    if k > 0.7 and (t + sl.blink) % 4.7 > 0.15 then
+        gc:setColorRGB(255, 255, 255)
+        local ew, ex, ey = sl.s > 5.3 and 2 or 1, floor(x + sl.look * 1.3), floor(y - sl.s * 0.3)
+        gc:fillRect(ex - 1 - ew, ey - 1, ew, ew + 1)
+        gc:fillRect(ex + 1, ey - 1, ew, ew + 1)
     end
 end
 
--- The djinn himself. `pose`: idle, think, point, cheer. `face`: smile, hmm, grin, surprised, dizzy, sad.
-local function djinn(gc, gx, gy, t, pose, face)
-    local sway = sin(t * 2) * 3
-    -- arms behind the body
-    color(gc, BODY_SHADE)
-    if pose == "cheer" then
-        gc:fillPolygon({gx - 18, gy + 18, gx - 23, gy + 24, gx - 32, gy - 2, gx - 26, gy - 5})
-        gc:fillPolygon({gx + 18, gy + 18, gx + 23, gy + 24, gx + 32, gy - 2, gx + 26, gy - 5})
-        color(gc, FACE)
-        disc(gc, gx - 30, gy - 5, 4)
-        disc(gc, gx + 30, gy - 5, 4)
-    end
-    -- torso
-    color(gc, BODY)
-    disc(gc, gx - 17, gy + 21, 6)
-    disc(gc, gx + 17, gy + 21, 6)
-    gc:fillPolygon({gx - 21, gy + 18, gx + 21, gy + 18, gx + 11, gy + 44, gx - 11, gy + 44})
-    color(gc, VEST)
-    gc:fillPolygon({gx - 20, gy + 18, gx - 5, gy + 18, gx - 8, gy + 38, gx - 13, gy + 38})
-    gc:fillPolygon({gx + 20, gy + 18, gx + 5, gy + 18, gx + 8, gy + 38, gx + 13, gy + 38})
-    color(gc, GOLD)
-    gc:drawLine(gx - 5, gy + 18, gx - 8, gy + 38)
-    gc:drawLine(gx + 5, gy + 18, gx + 8, gy + 38)
-    gc:fillRect(gx - 12, gy + 38, 24, 3)
-    -- arms in front
-    if pose == "idle" then
-        color(gc, BODY_SHADE)
-        oval(gc, gx, gy + 29, 18, 5)
-        color(gc, FACE)
-        disc(gc, gx - 15, gy + 29, 4)
-        disc(gc, gx + 15, gy + 29, 4)
-        color(gc, GOLD)
-        gc:fillRect(gx - 11, gy + 26, 2, 6)
-        gc:fillRect(gx + 9, gy + 26, 2, 6)
-    elseif pose == "think" then
-        color(gc, BODY_SHADE)
-        oval(gc, gx - 3, gy + 31, 15, 4)
-        gc:fillPolygon({gx + 12, gy + 31, gx + 18, gy + 27, gx + 9, gy + 13, gx + 4, gy + 16})
-        color(gc, FACE)
-        disc(gc, gx - 16, gy + 31, 4)
-        disc(gc, gx + 6, gy + 14, 4)
-    elseif pose == "point" then
-        color(gc, BODY_SHADE)
-        oval(gc, gx - 4, gy + 30, 14, 4)
-        gc:fillPolygon({gx + 14, gy + 20, gx + 19, gy + 26, gx + 38, gy + 14, gx + 35, gy + 9})
-        color(gc, FACE)
-        disc(gc, gx - 16, gy + 30, 4)
-        disc(gc, gx + 38, gy + 11, 4)
-    end
-    -- head
-    color(gc, FACE)
-    disc(gc, gx - 16, gy + 1, 4)
-    disc(gc, gx + 16, gy + 1, 4)
-    disc(gc, gx, gy, 16)
-    color(gc, GOLD)
-    disc(gc, gx + 17, gy + 6, 2)                        -- earring
-    color(gc, HAIR)
-    oval(gc, gx, gy - 14, 9, 4)
-    for k = 0, 7 do                                     -- a ponytail curling off the crown
-        local s = k / 7
-        disc(gc, gx + 2 + s * 13 + sway * s, gy - 18 - sin(s * pi) * 10 - s * 3, 4.5 - s * 2.6)
-    end
-    color(gc, GOLD)
-    oval(gc, gx + 3, gy - 19, 3.5, 2)
-    -- cheeks
-    color(gc, CHEEK)
-    oval(gc, gx - 10, gy + 6, 3, 2)
-    oval(gc, gx + 10, gy + 6, 3, 2)
-    -- eyes
-    local blink = (t % 3.7) < 0.13 and face ~= "dizzy" and face ~= "grin"
-    local lookx, looky = 0, 0
-    if face == "hmm" then
-        lookx, looky = sin(t * 1.7) > 0 and 1.5 or -1.5, -2
-    elseif pose == "point" or pose == "idle" then
-        lookx = (t % 6) < 2 and 1.5 or 0                -- glances at the speech bubble now and then
-    end
-    for _, ex in ipairs({gx - 6, gx + 6}) do
-        local ey = gy
-        if blink or face == "sad" then
-            color(gc, INK)
-            gc:drawArc(ex - 4, ey - 1, 8, 4, 180, 180)
-        elseif face == "grin" then
-            color(gc, INK)
-            gc:setPen("medium", "smooth")
-            gc:drawArc(ex - 4, ey - 2, 8, 7, 0, 180)
-            gc:setPen("thin", "smooth")
-        elseif face == "dizzy" then
-            color(gc, INK)
-            local r = 2 + sin(t * 8) * 0.5
-            gc:drawArc(ex - 4, ey - 4, 8, 8, (t * 400) % 360, 270)
-            gc:drawArc(ex - r, ey - r, 2 * r, 2 * r, (t * 400 + 180) % 360, 270)
-        else
-            local big = face == "surprised" and 1 or 0
-            gc:setColorRGB(255, 255, 255)
-            oval(gc, ex, ey, 4 + big, 5 + big)
-            color(gc, INK)
-            disc(gc, ex + lookx, ey + looky + 0.5, face == "surprised" and 1.5 or 2.2)
-            gc:setColorRGB(255, 255, 255)
-            gc:fillRect(ex + lookx - 1, ey + looky - 1, 1, 1)
+local function draw_pile(gc, px, py, t, hop)
+    color(gc, FLOOR)
+    oval(gc, px + 40, py + 7, 50, 3)
+    for i, sl in ipairs(SLOTS) do
+        local x, y = px + sl.x, py + sl.y
+        local born, gone = pile.born[i], pile.gone[i]
+        if gone then
+            local e = t - gone
+            if e < 0 then
+                mini(gc, x, y, sl, 1, t)
+            elseif e < 0.35 then                        -- hops up and pops into a puff
+                local s = e / 0.35
+                mini(gc, x, y - 9 * s, sl, 1 - s, t)
+                for p = 0, 4 do
+                    local a = p * 2 * pi / 5 + i
+                    disc(gc, x + cos(a) * (4 + 11 * s), y - 9 * s + sin(a) * (4 + 11 * s), 1.8 * (1 - s))
+                end
+            end
+        elseif i <= pile.n and not (born and t < born) then
+            local dy = hop and -abs(sin(t * 7 + i * 0.7)) * 4 or 0
+            if born and t - born < 0.4 then             -- drops in with a little bounce
+                local s = (t - born) / 0.4
+                dy = s < 0.7 and -46 * (1 - s / 0.7) ^ 2 or -3 * sin((s - 0.7) / 0.3 * pi)
+            end
+            mini(gc, x, y + dy, sl, 1, t)
         end
     end
-    -- eyebrows
-    color(gc, HAIR)
-    if face == "hmm" then
-        gc:drawLine(gx - 9, gy - 8, gx - 3, gy - 7)
-        gc:drawLine(gx + 3, gy - 9, gx + 9, gy - 10)
-    elseif face == "surprised" or face == "grin" then
-        gc:drawArc(gx - 10, gy - 11, 8, 4, 0, 180)
-        gc:drawArc(gx + 2, gy - 11, 8, 4, 0, 180)
-    end
-    -- mouth
-    gc:setColorRGB(126, 42, 78)
-    if face == "grin" then
-        gc:fillArc(gx - 6, gy + 2, 12, 10, 180, 180)
-    elseif face == "surprised" or face == "dizzy" then
-        oval(gc, gx, gy + 9, 2.5, 3)
-    elseif face == "hmm" then
-        gc:drawLine(gx - 3, gy + 9, gx + 3, gy + 8)
-    elseif face == "sad" then
-        gc:drawArc(gx - 5, gy + 8, 10, 6, 0, 180)
-    else
-        gc:setPen("medium", "smooth")
-        gc:drawArc(gx - 5, gy + 2, 10, 8, 180, 180)
-        gc:setPen("thin", "smooth")
+end
+
+-- the djinn ---------------------------------------------------------------------------------
+
+-- The djinn is a shapeshifter. Each form is its outline's radius at SAMPLES angles, and it melts
+-- from one form into the next: a soft square while it asks, a cloud while it thinks, a peak when
+-- something surprises it, a diamond when it guesses, round when it wins, a puddle when it loses.
+local R, SAMPLES = 22, 40
+
+local function outline(f)
+    local r = {}
+    for k = 1, SAMPLES do r[k] = f((k - 1) * 2 * pi / SAMPLES) end
+    return r
+end
+
+local function squircle(p, rot, size)
+    return function(a)
+        local c, s = abs(cos(a - rot)), abs(sin(a - rot))
+        return size / (c ^ p + s ^ p) ^ (1 / p)
     end
 end
+
+local FORMS = {
+    blob = outline(squircle(3, -0.15, 0.93)),
+    cloud = outline(function(a) return 0.97 + 0.09 * cos(5 * a + pi / 2) end),
+    round = outline(function() return 1 end),
+    peak = outline(function(a) return 1 + 0.15 * cos(3 * (a + pi / 2)) end),
+    diamond = outline(squircle(2.6, pi / 4 - 0.1, 0.95)),
+    puddle = outline(function(a) return 1 / sqrt((cos(a) / 1.3) ^ 2 + (sin(a) / 0.7) ^ 2) end),
+}
+local form, form_t = outline(function() return 1 end), nil
+
+local function morph(target, t)
+    local s = form_t and min(1, (t - form_t) * 8) or 1
+    local goal = FORMS[target]
+    for k = 1, SAMPLES do form[k] = lerp(form[k], goal[k], s) end
+    form_t = t
+end
+
+-- o.form: its shape; o.eyes: open, round, happy, sad; o.lx and o.ly: where it looks, -1..1;
+-- o.sx and o.sy: squash and stretch.
+local function djinn(gc, x, y, t, o)
+    local sx, sy, col = o.sx or 1, o.sy or 1, o.color
+    morph(o.form or "blob", t)
+    local pts = {}
+    for k = 1, SAMPLES do
+        local a = (k - 1) * 2 * pi / SAMPLES
+        local r = R * form[k] * (1 + 0.03 * sin(3 * a + t * 2.3) + 0.02 * sin(2 * a - t * 1.7))
+        pts[2 * k - 1], pts[2 * k] = x + cos(a) * r * sx, y + sin(a) * r * sy
+    end
+    color(gc, col)
+    gc:fillPolygon(pts)
+    local lx, ly, kind = o.lx or 0, o.ly or 0, o.eyes or "open"
+    local blink = (t % 3.6) < 0.12
+    for side = -1, 1, 2 do
+        local ex, ey = x + (side * 8 + lx * 6) * sx, y + (-3 + ly * 5) * sy
+        gc:setColorRGB(255, 255, 255)
+        if kind == "round" then
+            disc(gc, ex, ey, 5)
+        elseif kind == "happy" then
+            gc:fillArc(ex - 5, ey - 3, 10, 10, 0, 180)
+            color(gc, col)
+            gc:fillArc(ex - 2.5, ey - 0.5, 5, 6, 0, 180)
+        elseif kind == "sad" then
+            pill(gc, ex, ey + 2, 9, 2.7, -side * 0.45)
+        elseif blink then
+            oval(gc, ex, ey + 2, 3.6, 1.4)
+        else
+            pill(gc, ex, ey, 12, 3.2, lx * 0.35)
+        end
+    end
+end
+
+-- "!" over its head, popping in at size k.
+local function bang(gc, x, y, k, a)
+    color(gc, PINK)
+    pill(gc, x, y - 5 * k, 11 * k, 2.4 * k, a)
+    disc(gc, x - sin(a) * 6 * k, y + 5 * k, 2.4 * k)
+end
+
+-- How a passing reaction moves the djinn; returns its offset.
+local function react_pose(o, m, e)
+    if not m then return 0, 0 end
+    local k = m.kind
+    if k == "surprised" or k == "shocked" then
+        local s = sin(min(1, e / 0.45) * pi)
+        o.form, o.eyes, o.sx, o.sy, o.lx, o.ly = "peak", "round", 1 - 0.08 * s, 1 + 0.16 * s, 0, -0.2
+        return k == "shocked" and sin(e * 45) * 2.5 * max(0, 1 - e / 0.9) or 0, -12 * s
+    elseif k == "wow" then
+        o.form, o.eyes = "round", "happy"
+        return 0, -abs(sin(e * 8)) * 7 * max(0, 1 - e / 1.1)
+    elseif k == "knew" then
+        o.form, o.eyes = "round", "happy"
+        return 0, sin(min(1, e / 0.5) * pi) * 3
+    elseif k == "shrug" then
+        o.lx, o.ly = -0.8, -0.4
+    end
+    return 0, 0
+end
+
+local function react_marks(gc, m, e, x, y)
+    if not m then return end
+    local pop = min(1, e / 0.15) * (1 + 0.35 * sin(min(1, e / 0.35) * pi))
+    if m.kind == "surprised" then
+        bang(gc, x + 22, y - 28, pop, 0.2)
+    elseif m.kind == "shocked" then
+        bang(gc, x + 16, y - 31, pop * 0.9, -0.1)
+        bang(gc, x + 28, y - 27, pop * 0.9, 0.35)
+    elseif m.kind == "wow" then
+        color(gc, AMBER)
+        for i = 1, 6 do
+            local a, r = i * pi / 3 + e * 2, 24 + e * 26
+            sparkle(gc, x + cos(a) * r, y + sin(a) * r * 0.8, 3.5 * max(0, 1 - e / 1.1))
+        end
+    end
+end
+
+-- Sparkles circling the djinn once it is getting warm.
+local function warm_sparkles(gc, x, y, t, c)
+    if c < 0.7 then return end
+    local k = (c - 0.7) / 0.3
+    for i = 1, 3 do
+        local a, tw = t * 1.3 + i * 2.1, (sin(t * 5 + i * 2) + 1) / 2
+        color(gc, mix(BG, AMBER, k * (0.4 + 0.6 * tw)))
+        sparkle(gc, x + cos(a) * 31, y + sin(a) * 25, 1.5 + 2.5 * tw * k)
+    end
+end
+
+-- text and furniture ----------------------------------------------------------------------
 
 -- Text wrapped to a width; returns the lines.
 local function wrap(gc, text, width)
@@ -475,14 +565,26 @@ end
 
 -- A speech bubble with its tail pointing at (tx, ty).
 local function bubble(gc, x, y, w, h, tx, ty)
-    gc:setColorRGB(28, 18, 58)
-    rounded(gc, x + 2, y + 3, w, h, 10)
-    color(gc, PAPER)
-    gc:fillPolygon({x + 4, y + h * 0.5 - 8, x + 4, y + h * 0.5 + 8, tx, ty})
-    rounded(gc, x, y, w, h, 10)
+    color(gc, SHADOW)
+    rounded(gc, x, y + 2, w, h, 12)
+    color(gc, WHITE)
+    gc:fillPolygon({x + 4, y + h * 0.5 - 7, x + 4, y + h * 0.5 + 7, tx, ty})
+    rounded(gc, x, y, w, h, 12)
 end
 
--- Key caps along the bottom, e.g. {{"Y", "yes"}, {"N", "no"}}.
+-- A small bubble of bouncing dots while it thinks.
+local function typing(gc, x, y, t)
+    color(gc, SHADOW)
+    rounded(gc, x, y + 2, 46, 24, 12)
+    color(gc, WHITE)
+    rounded(gc, x, y, 46, 24, 12)
+    disc(gc, x - 6, y + 27, 3.5)
+    disc(gc, x - 14, y + 33, 2)
+    color(gc, SUB)
+    for i = 0, 2 do disc(gc, x + 13 + i * 10, y + 12 - max(0, sin(t * 7 - i * 0.9)) * 3, 2.6) end
+end
+
+-- Key caps along the bottom, e.g. {{"Y", "yes", TEAL}, {"N", "no", PINK}}.
 local function keys(gc, list, w, y)
     local total = 0
     for _, k in ipairs(list) do
@@ -492,52 +594,196 @@ local function keys(gc, list, w, y)
         total = total + cap + 4 + gc:getStringWidth(k[2]) + 12
     end
     local x = (w - total + 12) / 2
-    gc:setFont("sansserif", "b", 9)
     for _, k in ipairs(list) do
-        local cap = math.max(14, gc:getStringWidth(k[1]) + 8)
-        gc:setColorRGB(232, 226, 250)
-        rounded(gc, x, y, cap, 14, 3)
-        color(gc, INK)
-        centered(gc, k[1], x + cap / 2, y)
-        color(gc, PALE)
-        gc:setFont("sansserif", "r", 9)
-        gc:drawString(k[2], x + cap + 4, y, "top")
         gc:setFont("sansserif", "b", 9)
+        local cap = math.max(14, gc:getStringWidth(k[1]) + 8)
+        color(gc, k[3])
+        rounded(gc, x, y, cap, 14, 4)
+        color(gc, WHITE)
+        centered(gc, k[1], x + cap / 2, y)
+        gc:setFont("sansserif", "r", 9)
+        color(gc, SUB)
+        gc:drawString(k[2], x + cap + 4, y, "top")
         x = x + cap + 4 + gc:getStringWidth(k[2]) + 12
     end
 end
 
-local function sparkles(gc, cx, cy, t, count, radius)
-    for i = 1, count do
-        local a = i * 2 * pi / count + t * 0.6
-        local twinkle = (sin(t * 5 + i * 1.7) + 1) / 2
-        gc:setColorRGB(255, lerp(200, 245, twinkle), lerp(120, 200, twinkle))
-        sparkle(gc, cx + cos(a) * radius, cy + sin(a) * radius * 0.8, 1.5 + 2.5 * twinkle)
+local function format_factor(f)
+    if f >= 9.5 then return ("%d"):format(floor(f + 0.5)) end
+    return (("%.1f"):format(f):gsub("%.0$", ""))
+end
+
+local function commas(n)
+    local s = tostring(n)
+    while true do
+        local k
+        s, k = s:gsub("^(%d+)(%d%d%d)", "%1,%2")
+        if k == 0 then return s end
     end
 end
 
--- game flow ----------------------------------------------------------------------------
+-- The "÷4" from the last answer, floating up and fading.
+local function draw_popup(gc, px, py, t)
+    if not popup then return end
+    local top = SLOTS[max(1, pile.n)]
+    local x, y = px + top.x + 36, py + top.y - 16
+    local e = t - popup.t0
+    if e > 1.4 then popup = nil return end
+    color(gc, mix(popup.color, BG, max(0, (e - 0.8) / 0.6)))
+    gc:setFont("sansserif", "b", popup.big and 16 or 12)
+    centered(gc, popup.text, x, y - (1 - (1 - min(1, e / 0.5)) ^ 2) * 14)
+end
+
+-- How the possibilities narrowed, one bar per move on a log scale, coloured from cold to hot.
+-- Pink dots mark the answers that surprised it.
+local function chart(gc, x, y, w, h, solved, e)
+    local n = #history
+    local bars = n + 1 + (solved and 1 or 0)
+    local bw = min(10, floor((w - bars + 1) / bars))
+    local x0 = floor(x + (w - bars * (bw + 1) + 1) / 2)
+    local top, last = log(N), N
+    for i = 0, bars - 1 do
+        local v = i > n and 1 or trail[i] or last
+        if e > i * 0.04 then
+            local frac = log(max(v, 1)) / top
+            local bh = floor(2 + (h - 2) * frac)
+            local bx = x0 + i * (bw + 1)
+            color(gc, heat(1 - frac))
+            gc:fillRect(bx, y + h - bh, bw, bh)
+            if i > 0 and v > last * 1.25 then
+                color(gc, PINK)
+                disc(gc, bx + bw / 2, y + h - bh - 4, 1.6)
+            end
+        end
+        last = v
+    end
+end
+
+local function confetti(gc, w, h, t, e)
+    for i = 1, 18 do
+        local x = (i * 57) % w + sin(t * 2 + i) * 8
+        local y = (e * (46 + (i % 4) * 14) - (i * 37) % 110 - 10) % (h + 20) - 10
+        if e * (46 + (i % 4) * 14) - (i * 37) % 110 > 0 and y > 20 then
+            color(gc, KIN[i % #KIN + 1])
+            if i % 2 == 0 then
+                disc(gc, x, y, 2.2)
+            else
+                local a = t * 4 + i
+                local c, s = cos(a) * 2.6, sin(a) * 2.6
+                gc:fillPolygon({x + c, y + s, x - s, y + c, x - c, y - s, x + s, y - c})
+            end
+        end
+    end
+end
+
+local function status_bar(gc, w, n)
+    local label, sub
+    if state == "guess" then
+        label = "My guess"
+    elseif state == "won" then
+        label = "Solved!"
+    elseif state == "lost" then
+        label = "Stumped"
+    else
+        label, sub = ("Question %d"):format(num_asked + 1), "of " .. MAX_QUESTIONS
+    end
+    gc:setFont("sansserif", "b", 9)
+    color(gc, INK)
+    gc:drawString(label, 8, 4, "top")
+    if sub then
+        local x = 8 + gc:getStringWidth(label) + 4
+        gc:setFont("sansserif", "r", 9)
+        color(gc, SUB)
+        gc:drawString(sub, x, 4, "top")
+    end
+    -- how close it is: what's left, and a meter from cold to hot with a little blob riding it
+    local c = closeness(n)
+    local mx, mw = w - 60, 50
+    color(gc, TRACK)
+    rounded(gc, mx, 8, mw, 7, 3)
+    local fx = mx + 4 + (mw - 8) * c
+    color(gc, heat(c))
+    rounded(gc, mx, 8, fx - mx + 3, 7, 3)
+    disc(gc, fx, 11, 6)
+    gc:setColorRGB(255, 255, 255)
+    gc:fillRect(fx - 3, 8, 1, 3)
+    gc:fillRect(fx + 2, 8, 1, 3)
+    local k = floor(n + 0.5)
+    local text = ("~%d thing%s left"):format(k, k == 1 and "" or "s")
+    gc:setFont("sansserif", "b", 9)
+    color(gc, INK)
+    gc:drawString(text, mx - 14 - gc:getStringWidth(text), 4, "top")
+end
+
+-- game flow ------------------------------------------------------------------------------
 
 local function think()
     set_state("thinking")
     think_started, think_done = ms(), nil
-    local _, _, total = collect_active()
-    conf = 1 / total
+    local total
+    total, neff = spread()
+    conf, trail[#history] = 1 / total, neff
+    count_to(neff)
+    set_pile(pile_size(neff))
     search = (not should_guess(total)) and new_search() or nil
+end
+
+local function react(kind, seconds)
+    mood = {kind = kind, t0 = now(), till = now() + seconds}
+end
+
+-- Float up how much the last move cut the possibilities by (or grew them, in pink).
+local function show_change(before)
+    local f = before / neff
+    if f >= 1.05 then
+        popup = {text = "÷" .. format_factor(f), color = TEAL, t0 = now(), big = f >= 4}
+    elseif f <= 1 / 1.05 then
+        popup = {text = "×" .. format_factor(1 / f), color = PINK, t0 = now(), big = f <= 1 / 4}
+    else
+        popup = nil
+    end
+    return f
+end
+
+local function title()
+    set_state("title")
+    pile = {n = 0, born = {}, gone = {}, changed = now()}
+    set_pile(#SLOTS, 0.06)
+    count_to(N)
 end
 
 local function new_game()
     reset_game()
-    note, mood = nil, nil
+    note, mood, popup, said_close, trail = nil, nil, nil, false, {}
     think()
 end
 
-local function react(m, seconds)
-    mood, mood_until = m, now() + seconds
+local function answer(yes)
+    local p = predict(current_q)
+    local expected, before = yes and p or 1 - p, neff
+    apply_answer(current_q, yes)
+    think()
+    local f = show_change(before)
+    if f < 1 / 1.25 then                    -- it knocked out the favourites
+        react("shocked", 1.5)
+        note, note_color = "Wait, really?!", PINK
+    elseif expected < 0.2 then
+        react("surprised", 1.2)
+        note, note_color = "Oh! Didn't expect that.", PINK
+    elseif f >= 4 then
+        react("wow", 1.1)
+        note, note_color = "Ooh, that narrows it down!", TEAL
+    elseif expected > 0.93 then
+        react("knew", 0.9)
+    end
+    if not note and neff < 6 and not said_close then
+        note, note_color, said_close = "I'm getting close...", ORANGE, true
+    end
 end
 
 local function undo()
     if undo_move() then note = "Undone." else note = "Nothing to undo." end
+    note_color = SUB
     think()
 end
 
@@ -548,8 +794,7 @@ function on.timer()
             repeat search_step(search, 12000) until search.done or ms() - t0 > 70
         end
         if (not search or search.done) and not think_done then think_done = ms() end
-        if think_done and ms() - think_started >= 350 then  -- linger a beat so he visibly thinks
-            think_ms = think_done - think_started
+        if think_done and ms() - think_started >= 350 then  -- linger a beat so it visibly thinks
             if search then
                 current_q = search.best
                 set_state("question")
@@ -567,13 +812,12 @@ function on.charIn(ch)
     if state == "question" then
         note = nil
         if ch == "y" or ch == "n" then
-            apply_answer(current_q, ch == "y")
-            think()
+            answer(ch == "y")
         elseif ch == "s" or ch == "?" then
             skip_question(current_q)
-            note = "Skipped that one."
-            react("shrug", 1)
             think()
+            note, note_color = "Skipped that one.", SUB
+            react("shrug", 1)
         elseif ch == "u" then
             undo()
         end
@@ -581,13 +825,15 @@ function on.charIn(ch)
         if ch == "y" then
             set_state("won")
         elseif ch == "n" then
+            local before = neff
             reject_guess(current_guess)
             if num_asked > MAX_QUESTIONS then
                 set_state("lost")
             else
-                note = "Hmm! Let me keep asking..."
-                react("surprised", 1.4)
                 think()
+                show_change(before)
+                note, note_color = "Hmm! Let me keep asking...", PINK
+                react("shocked", 1.4)
             end
         elseif ch == "u" then
             undo()
@@ -604,103 +850,79 @@ end
 
 function on.escapeKey()
     if state ~= "thinking" then
-        set_state("title")
+        title()
         platform.window:invalidate()
     end
 end
 
--- painting -----------------------------------------------------------------------------
-
-local function status_bar(gc, w)
-    local label, sub
-    if state == "guess" then
-        label = "My guess"
-    elseif state == "won" then
-        label = "Solved!"
-    elseif state == "lost" then
-        label = "Stumped"
-    else
-        label, sub = ("Question %d"):format(num_asked + 1), "of " .. MAX_QUESTIONS
-    end
-    gc:setFont("sansserif", "b", 9)
-    color(gc, PALE)
-    gc:drawString(label, 8, 4, "top")
-    if sub then
-        local x = 8 + gc:getStringWidth(label) + 4
-        gc:setFont("sansserif", "r", 9)
-        gc:setColorRGB(130, 118, 180)
-        gc:drawString(sub, x, 4, "top")
-    end
-    -- how sure the djinn is
-    local bx, bw = w - 88, 70
-    gc:setColorRGB(52, 40, 96)
-    rounded(gc, bx, 7, bw, 7, 3)
-    color(gc, GOLD)
-    local fill = floor(bw * min(conf, 1))
-    if fill > 6 then rounded(gc, bx, 7, fill, 7, 3) end
-    sparkle(gc, w - 10, 10, 4)
-    if think_ms then
-        gc:setFont("sansserif", "r", 7)
-        gc:setColorRGB(120, 110, 170)
-        gc:drawString(("%.1fs"):format(think_ms / 1000), bx - 24, 6, "top")
-    end
-end
+-- painting -------------------------------------------------------------------------------
 
 function on.paint(gc)
     local w, h = platform.window:width(), platform.window:height()
     local t = now()
-    sky(gc, w, h, t)
+    color(gc, BG)
+    gc:fillRect(0, 0, w, h)
     gc:setPen("thin", "smooth")
 
-    local lx, ly = 46, h - 30                          -- lamp
-    local bob = sin(t * 2.2) * 3
-    local gx, gy = 62, 70 + bob                        -- djinn's head
+    local n = counted()
+    local c = closeness(n)
+    local px, py = 18, h - 33                          -- the pile's bottom-left
+    local x, y = 60, 90 + sin(t * 2.2) * 2.5           -- the djinn
+    local o = {color = heat(c), lx = 0.6, ly = -0.15}
+    local m = mood and t < mood.till and mood or nil
+    local me = m and t - m.t0 or 0
+    local bx, by, bw = 122, 26, w - 130
+    local footer = h - 19
 
     if state == "title" then
-        moon(gc, w - 34, 34, h)
-        local rise = min(1, (t - state_since) / 1.2)
-        rise = 1 - (1 - rise) ^ 3
-        gy = lerp(ly - 10, 70, rise) + bob * rise
-        smoke(gc, lx + 39, ly - 11, gx, gy + 44, t)
-        lamp(gc, lx, ly)
-        djinn(gc, gx, gy, t, "idle", "smile")
-        color(gc, GOLD)
-        gc:setFont("serif", "b", 24)
-        centered(gc, "DJINN", 210, 52)
-        color(gc, PALE)
+        local e = t - state_since
+        local k = min(1, e / 0.6)
+        local s = 1 - (1 - k) ^ 3 + sin(k * pi) * 0.25
+        draw_pile(gc, px, py, t)
+        o.sx, o.sy = s, s
+        if e < 1.8 then o.lx, o.ly = -0.1, 0.8 end    -- watches the pile fill up
+        djinn(gc, x, y, t, o)
+        gc:setFont("sansserif", "b", 24)
+        local word, cols = "DJINN", {BLUE, PURPLE, PINK, ORANGE, TEAL}
+        local lx = 214 - gc:getStringWidth(word) / 2
+        for i = 1, #word do
+            local ch = word:sub(i, i)
+            color(gc, cols[i])
+            gc:drawString(ch, lx, 38 + sin(t * 3 - i * 0.7) * 2, "top")
+            lx = lx + gc:getStringWidth(ch)
+        end
+        color(gc, INK)
         gc:setFont("sansserif", "r", 11)
-        centered(gc, "Think of any thing at all.", 210, 96)
-        centered(gc, "I'll read your mind.", 210, 113)
+        centered(gc, "Think of any thing at all.", 214, 82)
+        centered(gc, "I'll read your mind.", 214, 99)
+        color(gc, SUB)
+        gc:setFont("sansserif", "r", 9)
+        centered(gc, ("I know %s things."):format(commas(N)), 214, 122)
         if (t % 1.4) < 1 then
             gc:setFont("sansserif", "b", 10)
-            gc:setColorRGB(240, 220, 150)
-            centered(gc, "press enter", 210, 150)
+            color(gc, BLUE)
+            centered(gc, "press enter", 214, 150)
         end
         return
     end
 
-    status_bar(gc, w)
-    smoke(gc, lx + 39, ly - 11, gx, gy + 44, t)
-    lamp(gc, lx, ly)
-
-    local transient = mood and now() < mood_until and mood or nil
-    local bx, by, bw, bh = 122, 26, w - 130, 120
-    local footer = h - 20
+    if state == "won" then confetti(gc, w, h, t, t - state_since) end
+    status_bar(gc, w, n)
+    draw_pile(gc, px, py, t, state == "won")
+    draw_popup(gc, px, py, t)
 
     if state == "thinking" then
-        djinn(gc, gx, gy, t, "think", transient == "surprised" and "surprised" or "hmm")
-        for i = 1, 3 do                                -- thought bubbles drifting up
-            local s = ((t * 0.8 + i / 3) % 1)
-            gc:setColorRGB(220, 214, 245)
-            disc(gc, gx + 22 + s * 22, gy - 20 - s * 18, 1.5 + i)
-        end
-        bubble(gc, bx + 6, by + 34, 104, 44, gx + 24, gy - 6)
-        color(gc, INK)
-        gc:setFont("sansserif", "i", 16)
-        local dots = ("..."):sub(1, floor(t * 3) % 4)
-        gc:drawString("Hmm" .. dots, bx + 24, by + 46, "top")
+        o.form, o.lx, o.ly = "cloud", 0.45 + sin(t * 2.6) * 0.3, -0.8
+        local dx, dy = react_pose(o, m, me)
+        djinn(gc, x + dx, y + dy, t, o)
+        react_marks(gc, m, me, x + dx, y + dy)
+        typing(gc, bx + 6, by + 6, t)
     elseif state == "question" then
-        djinn(gc, gx, gy, t, "idle", transient == "shrug" and "hmm" or "smile")
+        if (t % 5) < 1.3 then o.lx, o.ly = 0, 0.15 end  -- glances back at you now and then
+        local dx, dy = react_pose(o, m, me)
+        warm_sparkles(gc, x, y, t, c)
+        djinn(gc, x + dx, y + dy, t, o)
+        react_marks(gc, m, me, x + dx, y + dy)
         gc:setFont("sansserif", "b", 16)
         local lines, lh, size = wrap(gc, QUESTIONS[current_q], bw - 24), 21, 16
         if #lines > 4 or (note and #lines > 3) then
@@ -708,62 +930,82 @@ function on.paint(gc)
             lines, lh, size = wrap(gc, QUESTIONS[current_q], bw - 24), 16, 12
         end
         local fit = math.max(64, 24 + #lines * lh + (note and 16 or 0))   -- the bubble hugs the text
-        bubble(gc, bx, by, bw, fit, gx + 22, gy - 2)
+        bubble(gc, bx, by, bw, fit, x + 24, y - 4)
         local text_y = by + 12
         if note then
             gc:setFont("sansserif", "i", 9)
-            gc:setColorRGB(130, 110, 170)
+            color(gc, note_color)
             gc:drawString(note, bx + 12, text_y, "top")
             text_y = text_y + 16
         end
         color(gc, INK)
         gc:setFont("sansserif", "b", size)
         for i, line in ipairs(lines) do gc:drawString(line, bx + 12, text_y + (i - 1) * lh, "top") end
-        keys(gc, {{"Y", "yes"}, {"N", "no"}, {"S", "skip"}, {"U", "undo"}}, w, footer)
+        keys(gc, {{"Y", "yes", TEAL}, {"N", "no", PINK}, {"S", "skip", AMBER}, {"U", "undo", PURPLE}}, w, footer)
     elseif state == "guess" then
-        djinn(gc, gx, gy, t, "point", "grin")
-        sparkles(gc, gx, gy + 6, t, 6, 34)
-        bubble(gc, bx, by, bw, bh, gx + 40, gy + 8)
-        gc:setFont("sansserif", "r", 12)
-        gc:setColorRGB(110, 92, 150)
-        centered(gc, "I think it's...", bx + bw / 2, by + 16)
+        o.form, o.lx, o.ly = "diamond", 0.7, -0.1
+        warm_sparkles(gc, x, y, t, 1)
+        djinn(gc, x + 3, y, t, o)
+        local bh = 112
+        bubble(gc, bx, by, bw, bh, x + 26, y - 2)
+        gc:setFont("sansserif", "r", 11)
+        color(gc, SUB)
+        centered(gc, "I think it's...", bx + bw / 2, by + 14)
         color(gc, INK)
-        gc:setFont("serif", "b", 24)
+        gc:setFont("sansserif", "b", 24)
         local name = OBJECTS[current_guess]
-        if gc:getStringWidth(name) > bw - 20 then gc:setFont("serif", "b", 16) end
+        local lh = 28
+        if gc:getStringWidth(name) > bw - 20 then gc:setFont("sansserif", "b", 16) lh = 20 end
         local lines = wrap(gc, name, bw - 20)
-        for i, line in ipairs(lines) do centered(gc, line, bx + bw / 2, by + 42 + (i - 1) * 28) end
-        keys(gc, {{"Y", "yes!"}, {"N", "no"}, {"U", "undo"}}, w, footer)
+        for i, line in ipairs(lines) do centered(gc, line, bx + bw / 2, by + 36 + (i - 1) * lh) end
+        gc:setFont("sansserif", "b", 10)
+        color(gc, heat(c))
+        centered(gc, ("%d%% sure"):format(floor(conf * 100 + 0.5)), bx + bw / 2, by + 42 + #lines * lh)
+        keys(gc, {{"Y", "yes!", TEAL}, {"N", "no", PINK}, {"U", "undo", PURPLE}}, w, footer)
     elseif state == "won" then
-        local jump = abs(sin(t * 5)) * 8
-        djinn(gc, gx, gy - jump, t, "cheer", "grin")
-        sparkles(gc, gx, gy - jump + 6, t, 10, 44)
-        bubble(gc, bx, by, bw, bh, gx + 24, gy - jump - 4)
+        local e = t - state_since
+        local jump = abs(sin(t * 6)) * 9
+        o.form, o.eyes, o.sy, o.sx = "round", "happy", 1 + 0.06 * sin(t * 12), 1 - 0.04 * sin(t * 12)
+        djinn(gc, x, y - jump, t, o)
+        local bh = 156
+        bubble(gc, bx, by - 2, bw, bh, x + 24, y - jump - 4)
         color(gc, INK)
-        gc:setFont("serif", "b", 24)
-        centered(gc, "I knew it!", bx + bw / 2, by + 16)
+        gc:setFont("sansserif", "b", 16)
+        centered(gc, "I knew it!", bx + bw / 2, by + 8)
         gc:setFont("sansserif", "b", 12)
         local lines = wrap(gc, OBJECTS[current_guess], bw - 24)
-        for i, line in ipairs(lines) do centered(gc, line, bx + bw / 2, by + 52 + (i - 1) * 16) end
-        gc:setFont("sansserif", "r", 11)
-        gc:setColorRGB(110, 92, 150)
-        local n = num_asked
-        centered(gc, ("in %d question%s"):format(n, n == 1 and "" or "s"), bx + bw / 2, by + 56 + #lines * 16)
-        keys(gc, {{"enter", "play again"}}, w, footer)
+        for i, line in ipairs(lines) do centered(gc, line, bx + bw / 2, by + 30 + (i - 1) * 15) end
+        gc:setFont("sansserif", "r", 9)
+        color(gc, SUB)
+        local q = num_asked
+        centered(gc, ("in %d question%s"):format(q, q == 1 and "" or "s"), bx + bw / 2, by + 32 + #lines * 15)
+        chart(gc, bx + 14, by + 72, bw - 28, 52, true, e)
+        gc:setFont("sansserif", "r", 7)
+        color(gc, SUB)
+        centered(gc, "how fast I narrowed it down", bx + bw / 2, by + 130)
+        keys(gc, {{"enter", "play again", BLUE}}, w, footer)
     elseif state == "lost" then
-        djinn(gc, gx + sin(t * 3) * 3, gy, t, "idle", "dizzy")
-        bubble(gc, bx, by + 14, bw, 84, gx + 22, gy - 2)
+        local e = t - state_since
+        o.form, o.eyes, o.color, o.lx, o.ly = "puddle", "sad", mix(heat(c), GRAY, 0.75), 0, 0.4
+        djinn(gc, x, y + 12, t, o)
+        bubble(gc, bx, by, bw, 140, x + 24, y + 2)
         color(gc, INK)
-        gc:setFont("serif", "b", 16)
-        centered(gc, "You stumped me!", bx + bw / 2, by + 34)
+        gc:setFont("sansserif", "b", 16)
+        centered(gc, "You stumped me!", bx + bw / 2, by + 12)
         gc:setFont("sansserif", "r", 11)
-        gc:setColorRGB(110, 92, 150)
-        centered(gc, "Well played, mortal.", bx + bw / 2, by + 62)
-        keys(gc, {{"enter", "play again"}}, w, footer)
+        color(gc, SUB)
+        centered(gc, "Well played.", bx + bw / 2, by + 36)
+        chart(gc, bx + 14, by + 62, bw - 28, 52, false, e)
+        gc:setFont("sansserif", "r", 7)
+        color(gc, SUB)
+        centered(gc, "how close I got", bx + bw / 2, by + 120)
+        keys(gc, {{"enter", "play again", BLUE}}, w, footer)
     end
 end
 
 -- For desktop previews of the screens.
 function ui_state() return state, current_q, current_guess end
+function ui_debug() return neff, pile.n, mood and mood.kind, popup and popup.text, note end
 
+title()
 timer.start(0.06)
