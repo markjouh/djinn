@@ -3,14 +3,13 @@
 
 A violation is P(premise) >= 0.75 with P(conclusion) <= 0.25, e.g. "a mammal
 that isn't an animal". Clean data has a handful (genuinely odd objects);
-misaligned or corrupted labels show up as hundreds.
+misaligned or corrupted labels show up as hundreds. Cells DeepSeek never
+labeled use d1-ultra's estimate.
 
-    python3 tools/check_matrix.py [matrix.csv]
+    python3 tools/check_matrix.py
 """
 
-import csv
-import sys
-from pathlib import Path
+from calibrate import load_labels
 
 IMPLIES = [
     ("Is it a mammal?", "Is it an animal?"),
@@ -24,10 +23,9 @@ IMPLIES = [
     ("Is it a dinosaur?", "Is it extinct?"),
     ("Can you fit it in your pocket?", "Can you hold it in one hand?"),
     ("Is it smaller than your hand?", "Is it smaller than a cat?"),
-    ("Is it smaller than a baseball?", "Is it smaller than a cat?"),
     ("Is it bigger than a house?", "Is it bigger than a car?"),
     ("Is it bigger than a car?", "Is it bigger than a person?"),
-    ("Is it bigger than a horse?", "Is it bigger than a dog?"),
+    ("Is it bigger than a person?", "Is it bigger than a dog?"),
     ("Is it a fruit?", "Is it food or drink?"),
     ("Is it a vegetable?", "Is it food or drink?"),
     ("Is it a candy?", "Is it a dessert or sweet treat?"),
@@ -44,28 +42,35 @@ IMPLIES = [
     ("Is it a kitchen appliance?", "Is it found in a kitchen?"),
     ("Is it a precious gem or jewel?", "Is it a type of stone or mineral?"),
     ("Is it a board game or card game?", "Is it a toy or game?"),
+    ("Is it a rodent?", "Is it a mammal?"),
+    ("Is it a monkey or ape?", "Is it a mammal?"),
+    ("Is it a job or occupation?", "Is it a person or a type of person?"),
+    ("Is it royalty or nobility?", "Is it a person or a type of person?"),
+    ("Is it a store or business?", "Is it a place people go to or visit?"),
 ]
+PERSON = "Is it a person or a type of person?"
 EXCLUDES = [
     ("Is it an animal?", "Is it man-made or manufactured?"),
     ("Is it bigger than a car?", "Can you hold it in one hand?"),
     ("Is it bigger than a house?", "Is it smaller than a cat?"),
     ("Can you fit it in your pocket?", "Is it bigger than a dog?"),
+    ("Is it a person or a type of person?", "Is it a plant or part of a plant?"),
+    ("Is it a place people go to or visit?", "Can you hold it in one hand?"),
 ]
 
 
 def main():
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "data" / "matrix.csv"
-    with open(path) as f:
-        reader = csv.reader(f)
-        objects = next(reader)[1:]
-        rows = {r[0]: [float(v) for v in r[1:]] for r in reader}
+    objects, questions, labels, _, decisions = load_labels()
+    rows = {q: [(d if v is None else v) / 255 for v, d in zip(labels[i], decisions["d1"][i])] for i, q in enumerate(questions)}
     total = 0
     for kind, pairs, bad in (("=>", IMPLIES, lambda a, b: a >= 0.75 and b <= 0.25),
                              ("excludes", EXCLUDES, lambda a, b: a >= 0.75 and b >= 0.75)):
         for a, b in pairs:
             if a not in rows or b not in rows:
                 continue
-            hits = [o for o, pa, pb in zip(objects, rows[a], rows[b]) if bad(pa, pb)]
+            # people are mammals but not "animals" in the everyday sense the labels use
+            exempt = rows.get(PERSON, [0] * len(objects)) if (a, b) == ("Is it a mammal?", "Is it an animal?") else [0] * len(objects)
+            hits = [o for o, pa, pb, x in zip(objects, rows[a], rows[b], exempt) if bad(pa, pb) and x < 0.75]
             total += len(hits)
             if hits:
                 print(f"{len(hits):4}  {a} {kind} {b}: {', '.join(hits[:8])}{' ...' if len(hits) > 8 else ''}")

@@ -4,8 +4,11 @@
 Each game runs firmware.ino built for the host (tools/host/), which talks over
 stdin/stdout exactly like USB serial. The player is told only its secret object
 and knows nothing about the matrix, the question list, or the object list:
-- a DeepSeek chat model (--model deepseek-flash) sees the raw serial output and
-  replies y/n, with the whole game so far in context;
+- a chat model sees the raw serial output and replies y/n, with the whole game
+  so far in context. The default is Claude Haiku 5.5 through OpenRouter
+  (anthropic/claude-haiku-5.5, high effort), which labeled none of the matrix;
+  DeepSeek (--model deepseek-flash, or deepseek/deepseek-v4.1-flash-1017 on
+  OpenRouter) agrees with its own labels and flatters the asker;
 - an OpenRouter decision model (--model perplexity/pplx-decider-v1.2, any slug
   with a "/") gets each question on its own and answers yes if the probability
   it returns is at least 0.5, like one consistent person (--sample instead
@@ -42,7 +45,9 @@ HOST_BIN = HOST_DIR / "build" / "djinn_host"
 FIRMWARE_DIR = ROOT / "firmware"
 
 API_URL = "https://api.deepseek.com/chat/completions"
-DEFAULT_MODEL = "deepseek-flash"  # DeepSeek-V4.1-Flash; or an OpenRouter decision model slug
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_CHAT = ("deepseek/", "anthropic/")  # OpenRouter slugs that play as chat models, not decision models
+DEFAULT_MODEL = "anthropic/claude-haiku-5.5"  # or deepseek-flash, or an OpenRouter decision model slug
 DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
 
 GAME_OVER = "Press any button for a new game"
@@ -75,6 +80,10 @@ def load_api_key(name="DEEPSEEK_API_KEY"):
 
 
 def is_decision_model(model):
+    return "/" in model and not model.startswith(OPENROUTER_CHAT)
+
+
+def is_openrouter(model):
     return "/" in model
 
 
@@ -104,13 +113,13 @@ def load_matrix():
         questions, grid = [], []
         for row in reader:
             questions.append(row[0])
-            grid.append([round(min(max(float(v), 0.0), 1.0) * 255) for v in row[1:]])
+            grid.append([None if v == "" else round(min(max(float(v), 0.0), 1.0) * 255) for v in row[1:]])
     return objects, questions, grid
 
 
-def load_engine_matrix():
+def load_engine_matrix(path=None):
     """The cells exactly as the firmware sees them (calibrated, quantized) and its NOISE_EPS."""
-    header = (FIRMWARE_DIR / "matrix.h").read_text()
+    header = Path(path or FIRMWARE_DIR / "matrix.h").read_text()
     names = re.search(r"object_names\[\] = \{(.*?)\};", header, re.S).group(1)
     objects = [json.loads(n) for n in re.findall(r'"(?:[^"\\]|\\.)*"', names)]
     texts = re.search(r"question_texts\[\] = \{(.*?)\};", header, re.S).group(1)
@@ -152,6 +161,8 @@ class Device:
 class Player:
     """An LLM that knows only its secret word and the device's screen output."""
 
+    effort = None  # reasoning effort for OpenRouter chat players (--effort); None leaves the model's default
+
     def __init__(self, api_key, model, word, allow_skip=False):
         self.api_key = api_key
         self.model = model
@@ -161,12 +172,18 @@ class Player:
         self.allow_skip = allow_skip
         self.messages = [{"role": "system", "content": prompt}]
         self.usage = {"prompt": 0, "cached": 0, "completion": 0, "reasoning": 0, "calls": 0}
+        if is_openrouter(model):
+            self.usage["cost"] = 0.0
 
     def _call(self, messages):
-        body = json.dumps({"model": self.model, "messages": messages, "max_tokens": 4000}).encode()
+        via_openrouter = is_openrouter(self.model)
+        body = {"model": self.model, "messages": messages, "max_tokens": 4000}
+        if via_openrouter:  # thinking on, as with the DeepSeek API's default (Haiku 5.5: adaptive, medium effort)
+            body["reasoning"] = {"effort": self.effort} if self.effort else {"enabled": True}
+        body = json.dumps(body).encode()
         delay = 2
         for attempt in range(12):
-            req = urllib.request.Request(API_URL, data=body, headers={
+            req = urllib.request.Request(OPENROUTER_CHAT_URL if via_openrouter else API_URL, data=body, headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
             })
@@ -186,11 +203,14 @@ class Player:
         u = data.get("usage", {})
         self.usage["calls"] += 1
         self.usage["prompt"] += u.get("prompt_tokens", 0)
-        self.usage["cached"] += u.get("prompt_cache_hit_tokens", 0)
+        self.usage["cached"] += u.get("prompt_cache_hit_tokens", 0) or (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
         self.usage["completion"] += u.get("completion_tokens", 0)
-        self.usage["reasoning"] += u.get("completion_tokens_details", {}).get("reasoning_tokens", 0)
+        self.usage["reasoning"] += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+        if "cost" in self.usage:  # with your own key (BYOK) the provider bills you directly as well
+            self.usage["cost"] += u.get("cost", 0.0) + (
+                (u.get("cost_details") or {}).get("upstream_inference_cost") or 0.0 if u.get("is_byok") else 0.0)
         msg = data["choices"][0]["message"]
-        return msg.get("content") or "", msg.get("reasoning_content") or ""
+        return msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or ""
 
     def answer(self, screen):
         """Returns ('y' | 'n' | '?', reasoning). Only the clean answer goes back into history."""
@@ -306,6 +326,8 @@ def diagnose(game, objects, questions, grid, engine):
     """
     e_objects, e_questions, e_rows, eps = engine
     e_q = {q: i for i, q in enumerate(e_questions)}
+    if game["target"] not in e_objects:  # a target this build doesn't know can't be replayed
+        return {"final_rank": None, "ranks": [], "contradictions": []}
     t = e_objects.index(game["target"])
     log_yes = [math.log(eps + (1 - 2 * eps) * v / 255) for v in range(256)]
     log_no = [math.log(1 - eps - (1 - 2 * eps) * v / 255) for v in range(256)]
@@ -388,6 +410,9 @@ def main():
                     help="DeepSeek chat model, or an OpenRouter decision model slug (contains '/')")
     ap.add_argument("--binary", type=Path, help="play this host build instead of building the current firmware")
     ap.add_argument("--allow-skip", action="store_true", help="chat players may answer ? to skip a question")
+    ap.add_argument("--effort", choices=("low", "medium", "high"),
+                    help="reasoning effort for OpenRouter chat players (default: high for Claude, else the model's own)")
+    ap.add_argument("--header", type=Path, help="the matrix.h --binary was built from, for the post-game replay")
     ap.add_argument("--sample", action="store_true",
                     help="decision players answer yes with the model's probability instead of p >= 0.5")
     ap.add_argument("--seed", type=int, default=0)
@@ -396,8 +421,9 @@ def main():
     ap.add_argument("--summary-only", action="store_true", help="just summarize --out")
     args = ap.parse_args()
 
+    Player.effort = args.effort or ("high" if args.model.startswith("anthropic/") else None)
     objects, questions, grid = load_matrix()
-    engine = load_engine_matrix()
+    engine = load_engine_matrix(args.header)
     if args.targets:
         targets = args.targets.read_text().split("\n")
         targets = [t for t in targets if t.strip()]
@@ -414,7 +440,7 @@ def main():
 
     if not args.summary_only and todo:
         binary = args.binary or build_host()
-        api_key = load_api_key("OPENROUTER_API_KEY" if is_decision_model(args.model) else "DEEPSEEK_API_KEY")
+        api_key = load_api_key("OPENROUTER_API_KEY" if is_openrouter(args.model) else "DEEPSEEK_API_KEY")
         print(f"Playing {len(todo)} games with {args.model} ({len(done)} already in {args.out})")
         lock = threading.Lock()
         failed = []

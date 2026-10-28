@@ -23,7 +23,7 @@ Prerequisites on macOS: `brew install luajit libusb pkgconf`, plus Rust (`rustup
 python3 nspire/build.py
 ```
 
-This writes `nspire/build/djinn.lua` (785 KB). Each cell's P(yes) is quantized to one of 64 log-odds levels, one character per cell, one string per object. The build also runs the program under LuaJIT to precompute the opening book: the question for every yes/no path up to 10 answers (2,047 entries). Those first searches over every object are the slow ones, so the calculator never runs them. Rebuild whenever `firmware/matrix.h` changes.
+This writes `nspire/build/djinn.lua` (928 KB). Each cell's P(yes) is quantized to one of 64 log-odds levels, one character per cell, one string per object. The build also runs the program under LuaJIT to precompute the opening book: the question for every yes/no path up to 10 answers (2,047 entries). Those first searches over every object are the slow ones, so the calculator never runs them. Rebuild whenever `firmware/matrix.h` changes.
 
 Package it with [Luna](https://github.com/ndless-nspire/Luna) (built at `a9924a9`; needs zlib, which macOS has):
 
@@ -32,7 +32,7 @@ git clone https://github.com/ndless-nspire/Luna && make -C Luna
 Luna/luna nspire/build/djinn.lua nspire/build/djinn.tns
 ```
 
-`djinn.tns` is about 312 KB.
+`djinn.tns` is about 374 KB.
 
 ## Upload
 

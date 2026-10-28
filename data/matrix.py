@@ -32,6 +32,9 @@ always billed as misses (cache hit $0.003/M vs miss $0.15/M off-peak).
     python3 data/matrix.py            # both passes, then export matrix.csv
     python3 data/matrix.py -n 30      # pilot on the first 30 objects
     python3 data/matrix.py --cells asked.json --think asked.json
+    python3 data/matrix.py --export-only   # no API calls; cells without a label stay blank
+
+Cells left blank are calibrated from d1-ultra alone (tools/calibrate.py).
 """
 
 import argparse
@@ -188,7 +191,7 @@ def cell_pass(client, obj, question):
 
 
 def init_db(path):
-    db = sqlite3.connect(path, check_same_thread=False)
+    db = sqlite3.connect(path, check_same_thread=False, timeout=120)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("CREATE TABLE IF NOT EXISTS logprobs (object TEXT, question TEXT, pass TEXT, prob REAL, "
                "PRIMARY KEY (object, question, pass))")
@@ -228,13 +231,14 @@ def main():
     ap.add_argument("--cells", type=Path,
                     help="JSON [object, question] pairs to re-ask one at a time, e.g. from simulate.py --asked-out")
     ap.add_argument("--think", type=Path, help="JSON [object, question] pairs to get a thinking-mode second opinion on")
+    ap.add_argument("--export-only", action="store_true", help="skip every pass and export, leaving unlabeled cells blank")
     args = ap.parse_args()
 
     objects = load_list(DATA / "objects.txt")[:args.n]
     questions = load_list(DATA / "questions.txt")
     q_index = {q: i for i, q in enumerate(questions)}
     db, lock = init_db(args.db), threading.Lock()
-    client = Client(load_api_key())
+    client = None if args.export_only else Client(load_api_key())
 
     def have(pass_name):
         rows = db.execute("SELECT object, question, prob FROM logprobs WHERE pass = ?", (pass_name,))
@@ -245,7 +249,7 @@ def main():
     # stray gaps from malformed lines go straight to the cell pass instead.
     listed = have("list")
     groups = {}
-    for o in objects:
+    for o in [] if args.export_only else objects:
         lacking = tuple(q for q in questions if (o, q) not in listed)
         if len(lacking) >= 10:
             groups.setdefault(lacking, []).append(o)
@@ -264,14 +268,15 @@ def main():
         time.sleep(10)
         run("list", [(o,) for o in todo[2:]], do_list, args.workers, db, lock)
     listed = have("list")
-    print(f"  {client.usage} ~${client.cost():.2f}")
+    if client:
+        print(f"  {client.usage} ~${client.cost():.2f}")
 
     def confident(p):
         return p is not None and (p <= LIST_CONFIDENT or p >= 1 - LIST_CONFIDENT)
 
     celled = have("cell")
-    unsure = [(o, q) for o in objects for q in questions
-              if (o, q) not in celled and not confident(listed.get((o, q)))]
+    unsure = [] if args.export_only else [(o, q) for o in objects for q in questions
+                                         if (o, q) not in celled and not confident(listed.get((o, q)))]
     if args.cells:
         # Cells the engine actually asks about; the list pass's confident errors matter most here.
         wanted = {tuple(c) for c in json.loads(args.cells.read_text())}
@@ -286,9 +291,10 @@ def main():
         return [(obj, question, "cell", p)] if p is not None else []
 
     failed = run("cell", unsure, do_cell, args.workers, db, lock)
-    print(f"  {client.usage} ~${client.cost():.2f}")
+    if client:
+        print(f"  {client.usage} ~${client.cost():.2f}")
 
-    if args.think:
+    if args.think and client:
         thought = have("think")
         known = set(objects)
         wanted = sorted({tuple(c) for c in json.loads(args.think.read_text())
@@ -316,20 +322,21 @@ def main():
             holes += p is None
             row.append(p)
         grid.append(row)
-    if holes:
+    if holes and not args.export_only:
         print(f"{holes} cells still missing ({failed} failed requests) - rerun to fill; not exporting")
         sys.exit(1)
     with open(args.csv, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["question"] + objects)
         for q, row in zip(questions, grid):
-            w.writerow([q] + [f"{p:.4f}" for p in row])
+            w.writerow([q] + ["" if p is None else f"{p:.4f}" for p in row])
     with open(args.csv.with_name("second_opinions.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["question"] + objects)
         for q in questions:
             w.writerow([q] + [("" if (o, q) not in thought else str(int(thought[(o, q)]))) for o in objects])
-    print(f"exported {len(questions)} x {len(objects)} to {args.csv} ({len(thought)} second opinions)")
+    print(f"exported {len(questions)} x {len(objects)} to {args.csv} ({len(thought)} second opinions, "
+          f"{holes} cells without a label)")
 
 
 if __name__ == "__main__":

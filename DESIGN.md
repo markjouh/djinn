@@ -8,7 +8,7 @@ Djinn plays 20 questions. The player thinks of an object, and the device asks ye
 
 The core data structure is a 2D matrix of probabilities: `matrix[question][object]`. Each cell in `firmware/matrix.h` holds P(yes | object, question) -- the calibrated probability that a player would answer "yes" to that question if they were thinking of that object. For example, P(yes | "dog", "Is it a mammal?") ≈ 0.97.
 
-The matrix currently has 1835 objects and 378 questions, giving ~694K cells. Each cell is quantized to a uint8 (0-255), so the full matrix is ~694KB in flash.
+The matrix currently has 2000 objects and 414 questions, giving 828K cells. Each cell is quantized to a uint8 (0-255), so the full matrix is ~828KB in flash.
 
 Yes answers are sparse: only 6.5% of cells lean yes, and 91% are confident no. The matrix stays dense anyway, because the no cells are what rule objects out, and a sparse store with a default "no" would only be compression. What mattered for accuracy was how much each cell is trusted (see *Calibration*).
 
@@ -23,9 +23,13 @@ Prompt layout follows DeepSeek's prefix cache, which we measured: hits come in 1
 
 3. **Second opinions.** For the cells games actually use, a thinking-mode verdict (`matrix.py --think`, batched per object). After reasoning the answer's logprobs are all 0 or 1, so it's a hard y/n stored in `data/second_opinions.csv`. Thinking doesn't settle disputed cells: on cells players contradicted, it sided with the player only 54% of the time. But it flags them. Averaged with the logprob label, a disputed cell lands near 0.5 and stops misleading the engine. Which cells: every cell asked when simulated players (calibrated answers plus 5% random flips, 5 games per object) play each object, so real games' side paths are covered too. ~140K cells (20% of the matrix) cover ~95% of what real games ask, at ~$4e-5 each. Reasoning output is nearly all of that; the prompts are too short to cache.
 
-4. **d1-ultra.** Liquid's `liquid/d1-ultra` decision model, through OpenRouter's Decisions API (`data/decisions.py`, exports `data/d1_ultra.csv`). It answers a yes/no question with a probability from one forward pass and bills input tokens only, so the whole matrix cost $0.70 and took ~2 minutes. On its own it hedges more than the DeepSeek labels. But as an independent estimate it's as good as the thinking second opinions (held-out log loss 0.162 vs 0.164) and covers every cell, and the two combined beat both (0.142). Five decision models were compared as labelers on 23.6K cells; d1-ultra was best by a clear margin (calibrated log loss 0.191; jev-1.14 0.217, pplx-decider-v1.2 0.222, d1 0.260, microsoft-decision-1 0.295, pplx-decider-flash 0.323).
+4. **d1-ultra.** Liquid's `liquid/d1-ultra` decision model, through OpenRouter's Decisions API (`data/decisions.py`). It answers a yes/no question with a probability from one forward pass and bills input tokens only, so the whole matrix costs about $0.70 per pass and takes a few minutes. Every cell is asked in two orders: object by object (the object is the shared state, its questions batched 100 at a time; `data/d1_ultra.csv`) and question by question (the question is the state, objects batched; `data/d1_ultra_q.csv`). The two reads agree on 99.3% of cells and differ on the shaky ones (is a lime "alive"?). Their mean in log-odds beats either alone on held-out games, alone (log loss 0.160 vs 0.169 object order / 0.192 question order on dev300) and combined with DeepSeek (0.113 vs 0.116). On its own it hedges more than the DeepSeek labels. But as an independent estimate it's as good as the thinking second opinions (held-out log loss 0.162 vs 0.164) and covers every cell, and the two combined beat both (0.142). Five decision models were compared as labelers on 23.6K cells; d1-ultra was best by a clear margin (calibrated log loss 0.191; jev-1.14 0.217, pplx-decider-v1.2 0.222, d1 0.260, microsoft-decision-1 0.295, pplx-decider-flash 0.323).
 
-The logprob matrix cost about $2 to build (output tokens dominate), second opinions about $6, and d1-ultra $0.70. `tools/check_matrix.py` checks implications that must hold (mammal ⇒ animal, fits in a pocket ⇒ holdable in one hand); the current matrix has ~30 violations, all genuinely odd objects (toy dinosaur, ski as "worn on your feet").
+5. **Decision-model second opinions.** For the cells games actually ask, two more decision models: nace-ai's Drex Max and respan's Span-02 (`data/decisions.py --model ... --cells`), each read in both orders like d1-ultra (`data/drex_max.csv`, `drex_max_q.csv`, `span_02.csv`, `span_02_q.csv`, blank elsewhere; both take at most 16 questions per request). They were picked on dev games. Each candidate's P(yes), logged when it played, was scored on cells the evaluation players also asked, averaged in log-odds with the engine's own estimate. Drex Max plus Span-02 was the best pair (log loss 0.142 → 0.129 on 8.2K cells) because their mistakes differ: pplx-decider and Drex Max err alike, so that pair added less than either one alone. The labeling wording ("someone is thinking of X") beat the player wording for both. As with the thinking second opinions, the cells come from simulated games (three per object, calibrated answers with 4% flips) plus every cell asked in logged games, except on held-out targets. Two more simulation passes on the rebuilt engine caught the cells its new paths reach. That's 115,631 cells (14% of the matrix), covering 87% of what simulated games ask and 86-92% of what held-out games asked.
+
+The logprob matrix cost about $2 to build (output tokens dominate), second opinions about $6, d1-ultra $1.05 for both orders, and the decision-model second opinions $1.64 for all four reads. Cells added in the October 2026 audit and the question round after it (325 new objects, 44 new questions: ~203K cells) have d1-ultra labels only, by choice: for an independent player (pplx-decider), d1-ultra's two reads alone predict answers as well as d1-ultra plus DeepSeek (held-out log loss 0.137 vs 0.139); most of what DeepSeek adds shows up with DeepSeek players, who agree with their own model's labels. `data/matrix.py --export-only` leaves those cells blank in `matrix.csv`, and calibration uses d1-ultra alone for them.
+
+`tools/check_matrix.py` checks implications that must hold (mammal ⇒ animal, fits in a pocket ⇒ holdable in one hand, rodent ⇒ mammal, job ⇒ person); the current matrix has 32 violations, all genuinely odd objects (toy dinosaur, ski as "worn on your feet", shrimp as food rather than alive). People are exempt from mammal ⇒ animal: d1-ultra calls a doctor a mammal but not an animal, which is the everyday reading.
 
 ### Data quality issues we found
 
@@ -57,11 +61,24 @@ Only the matrix and simulations were used to pick these, never evaluation games.
 
 **Duplicates and ambiguous names.** Removed ~30 true synonyms and plurals (welcome mat/door mat, briefs/underpants, chopstick/chopsticks, carpet/rug, carousel/merry-go-round, ...), keeping general/specific pairs like ball/soccer ball. 27 names that ordinary people read two ways got qualifiers ("drum stick", "cooking pot", "shot of liquor", "bar (pub)", "quarter (coin)", "tablet computer").
 
+**The October 2026 audit.** Both lists were read end to end and checked against the matrix (object pairs the whole question set can barely tell apart, by J below; question pairs whose columns correlate above 0.85):
+- **160 objects removed.** Near-duplicates people rarely think of on their own (outdoor grill/grill, cereal and soup bowl/bowl, Lego set/Lego brick, wireless and mechanical keyboard/computer keyboard, lawn, patio and camping chair/folding chair, three kinds of tape/tape), obscure accessories and parts (lens cap, lint trap, headrest, gas cap, chopstick wrapper), and "chest" (also a body part). Common twins stay (dime/nickel, wedding ring/ring, movie ticket/ticket): removed, a player thinking of one would lose.
+- **15 renamed** to everyday or unambiguous names: fireplace (was fireplace mantle), milk, water, butter, honey, paint, bear, boot, clock, DVD player, power strip, hot glue gun, paperweight, desktop computer (absorbing computer tower), and muffler (car), which a player took for a scarf.
+- **325 common things added**, to 2000: people, jobs and characters (doctor, teacher, firefighter, pirate, astronaut, Santa Claus, snowman, robot; king, queen and knight carry qualifiers after players took them for a playing card and a chess piece), places (zoo, farm, airport, supermarket, playground, swimming pool, city), generic animals and plants (fish, bird, insect, tree, worm) and more animals (reindeer, leopard, woolly mammoth), weather and nature (rain, wind, sand, snowflake), body parts, kitchen staples (salt, sugar, flour, ketchup), dishes, fruit and vegetables, and household things (laptop, mug, drinking glass, stove, shower, stairs, typewriter, CD).
+- **8 questions removed**, each a near-copy of another across all objects: bigger than a horse (vs a car, r = 0.97), larger than a bicycle (vs a person), smaller than a baseball (vs your hand), edible (vs food or drink), does it fly (vs fly or travel through the air), served at a restaurant, used for sitting, and found in an office or school (read far more broadly by players than by labelers).
+- **18 questions added**, mostly for the new categories: person, job, uniform, royalty, can it talk, a place people visit, store or business, found on a farm, used in emergencies, cooking ingredient, baby or young version, rodent, monkey or ape, blue, rings around it, and associated with Mexico / Italy / China or Japan.
+
+In simulation the new objects play as well as the old (wins 98.1% vs 98.4%, within 20 moves 71% vs 73%, calibrated player with 4% flips).
+
+**Question round after the audit.** Mined from the new matrix and from simulated games only (never held-out games): the pairs the question set could barely separate (nickel/quarter/dime, credit/debit card, king/queen, minivan/SUV, sunrise/sunset, bee/wasp, the planets), people that blurred together (scientist/librarian, detective/spy), missing colors, and new objects that played slowly (judge, librarian, spy, supermarket, flour, kimchi). 31 candidates were written for them and labeled with d1-ultra in both orders ($0.18), then checked one by one: which objects each says yes to, which hard pairs it separates, and its correlation with the existing questions. Five were dropped as too subjective or redundant ("is it a general name that covers many kinds" said yes to 559 objects including cheese and salad). Four were reworded: "usually thought of as male / female" pulled in job stereotypes (nurse, doctor) and became "specifically male (like a king or a bull)" / "specifically female (like a queen or a hen)"; "performs for an audience" caught instruments and became "a performer or entertainer". "Associated with China or Japan" became "East Asia (China/Japan/Korea)" so kimchi fits. 26 were added: coin value (two), borrowing money, sliding doors, the morning, honey, a pit or stone, grows on a tree, farther from the Sun than Earth, solves crimes, teaches, weddings, the United States, digging, yellow, purple, leads or governs, law or courts, buy food there, a powder, catching fish or animals, dancing, specifically male / female, a science laboratory, a performer.
+
+The round was neutral in play: on 260 dev targets, within 20 moves stayed at 93.1% for pplx-decider and Drex Max and moved 86.5% → 84.2% for Haiku (wins 96.9% → 98.5%), all within noise; on the 200 training-split targets (mostly new objects) pplx-decider stayed at 98.5%. The new questions came up only ~0.3 times a game and players almost never contradicted them (3 of 112), so they stay. The reason they can't move the numbers is in *Evaluation*: slow games are caused by contradicted cells, not missing questions.
+
 ## The Algorithm
 
 ### Bayesian inference
 
-At game time, the device maintains a probability distribution (posterior) over all 1866 objects, initialized to uniform. After each yes/no answer, it updates:
+At game time, the device maintains a probability distribution (posterior) over all objects, initialized to uniform. After each yes/no answer, it updates:
 
 ```
 P(object | answers) ~ P(object) * product of likelihoods
@@ -76,7 +93,7 @@ A raw logprob label isn't the probability a player says yes. In ~18K logged answ
 - anything in between was close to a coin flip (a label of 0.05 drew "yes" 21% of the time, 0.9 only ~70%);
 - questions ranged from never contradicted ("Does it have fur or hair?") to 20-36% ("Is it found in an office or school?", read far more broadly by players than by the labeler).
 
-The old uniform 10% noise threw away evidence on the crisp ~95% of cells and over-trusted the fuzzy ones. `calibrate.py` fits P(yes | cell, question) = lo_q + (hi_q - lo_q) * shape(cell): a monotone curve over the cell (isotonic), with per-question clear-no / clear-yes rates shrunk toward the global ones. There's one model for cells with a second opinion (clear cells contradicted 1.4% / 3.2%), one for cells without (2.3% / 5.7%), and one for d1-ultra. A cell's probability averages the DeepSeek and d1-ultra estimates in logit space. `generate_header.py` bakes it into `matrix.h`. Only training-split games are used (`eval_runs/train_*.jsonl` and the benchmark-target runs), never dev or held-out ones.
+The old uniform 10% noise threw away evidence on the crisp ~95% of cells and over-trusted the fuzzy ones. `calibrate.py` fits P(yes | cell, question) = lo_q + (hi_q - lo_q) * shape(cell): a monotone curve over the cell (isotonic), with per-question clear-no / clear-yes rates shrunk toward the global ones. There's one model for cells with a second opinion (clear cells contradicted 1.4% / 3.2%), one for cells without (2.3% / 5.7%), and one each for d1-ultra, Drex Max and Span-02, whose input is the log-odds mean of the model's two reads. A cell's probability averages every estimate it has in logit space, with equal weights: DeepSeek's (cells added since the audit have none), d1-ultra's, and the two decision-model second opinions where the cell has them. On 22.7K held-out dev answers from six players that label nothing (Haiku, jev, GPT-6 Luna, d1.1, Mercury, Clef), adding the second opinions cut log loss from 0.184 to 0.166, and every player gained. Doubling Drex Max's weight scored 0.165, too small a gain to justify a tuned weight. `generate_header.py` bakes it into `matrix.h`. Only training-split games are used (`eval_runs/train_*.jsonl` and the benchmark-target runs), never dev or held-out ones.
 
 ### Question selection
 
@@ -106,7 +123,7 @@ The djinn v1 board (LibrePCB project, separate from this repo) is a Waveshare RP
 
 The engine is integer-only, so it also runs on an RP2040 Pico.
 
-The matrix lives in flash (read-only, ~694KB). Game-time math is integer only: lookup tables for log-likelihoods, entropies and posterior weights are built once at boot. The firmware builds to 810KB of flash (19%) and 34KB of RAM (6%) on the RP2350-Zero, so the object list could grow several-fold. Picking the first question is the heaviest step, ~690K multiply-adds over all objects and questions.
+The matrix lives in flash (read-only, ~828KB). Game-time math is integer only: lookup tables for log-likelihoods, entropies and posterior weights are built once at boot. The firmware builds to 947KB of flash (22%) and 35KB of RAM (6%) on the RP2350-Zero, so the object list could grow several-fold. Picking the first question is the heaviest step, ~828K multiply-adds over all objects and questions.
 
 ### Storage optimization (future)
 
@@ -120,11 +137,11 @@ Deep hierarchical clustering was considered but rejected -- hard boundaries don'
 
 ## Project Files
 
-- `data/objects.txt` -- comma-separated list of 1835 objects
-- `data/questions.txt` -- comma-separated list of 378 yes/no questions
-- `data/matrix.py` -- populates the matrix from DeepSeek logprobs plus second opinions (key `DEEPSEEK_API_KEY` in `.env`), stores in `matrix.db`, exports CSVs
+- `data/objects.txt` -- comma-separated list of 2000 objects
+- `data/questions.txt` -- comma-separated list of 414 yes/no questions
+- `data/matrix.py` -- populates the matrix from DeepSeek logprobs plus second opinions (key `DEEPSEEK_API_KEY` in `.env`), stores in `matrix.db`, exports CSVs (`--export-only` without API calls, leaving unlabeled cells blank)
 - `data/matrix.csv` -- logprob labels (rows=questions, columns=objects); `data/second_opinions.csv` -- thinking-mode verdicts (blank where none)
-- `data/decisions.py` -- labels every cell with d1-ultra via OpenRouter (key `OPENROUTER_API_KEY` in `.env`); `data/d1_ultra.csv` -- its export
+- `data/decisions.py` -- labels every cell with d1-ultra via OpenRouter (key `OPENROUTER_API_KEY` in `.env`), in object order (`data/d1_ultra.csv`) or question order (`--order question`, `data/d1_ultra_q.csv`); with `--model nace-ai/drex-max` or `respan/span-02` and `--cells`, second opinions on chosen cells (`data/drex_max.csv`, `data/span_02.csv` and their `_q` twins)
 - `data/calibration.json` -- output of `tools/calibrate.py`
 - `tools/generate_header.py` -- calibrates and quantizes the CSVs into a C header (`firmware/matrix.h`)
 - `tools/check_matrix.py` -- implication checks on `matrix.csv`
@@ -137,9 +154,9 @@ Deep hierarchical clustering was considered but rejected -- hard boundaries don'
 
 ## Evaluation
 
-`tools/eval_asker.py` plays the host-built firmware against DeepSeek-V4.1-Flash agents (thinking mode). Each agent sees only its secret word and the device's serial output, and answers y/n. The player prompt is the same throughout.
+`tools/eval_asker.py` plays the host-built firmware against LLM agents. Each agent sees only its secret word and the device's serial output, and answers y/n. The player prompt is the same throughout. Rounds 1-3 used DeepSeek-V4.1-Flash agents (thinking mode); since the October 2026 audit the default is Claude Haiku 5.5 at high effort (see *Players* below).
 
-Target splits in `eval_runs/`: `train` (199) and `benchmark` (100) games are training data for calibration; `dev300` is for choosing between changes; `final300` (300 objects never used for anything) is the honest estimate.
+Target splits in `eval_runs/`: `train` (199), `benchmark` (100) and `train_v5` (200, mostly objects added in the audit) games are training data for calibration; `dev300` is for choosing between changes; `final300` (300 objects never used for anything) and `new200` (200 objects added in the audit, never trained on) are the honest estimates.
 
 | | Wins | Within 20 moves | Median / mean moves | First guess right |
 |---|---|---|---|---|
@@ -157,14 +174,66 @@ What each round-2 step bought, on the same targets (dev, 100 then 300):
 
 Players now contradict ~2.5% of the cells the engine asks, down from ~10%.
 
-**Decision-model players.** DeepSeek players think with the whole game in context and agree closely with DeepSeek labels, which flatters the asker. `eval_asker.py --model <OpenRouter decision model>` instead asks a decision model each question on its own and answers yes if P(yes) ≥ 0.5: one consistent person. (`--sample` answers yes with probability P instead, like a random person from a crowd, but that makes every borderline cell a coin flip; 11% of sampled answers went against the model's own lean.) Decision players accept a guess only at P ≥ 0.9: right guesses all scored ≥ 0.95, while d1 accepted near-misses like "bridge" → "Golden Gate Bridge" at 0.56-0.94. They cost ~$0.005 per 200 games; DeepSeek remains the default player. Never use d1-ultra as a player, since it labels the matrix.
+**Decision-model players.** DeepSeek players think with the whole game in context and agree closely with DeepSeek labels, which flatters the asker. `eval_asker.py --model <OpenRouter decision model>` instead asks a decision model each question on its own and answers yes if P(yes) ≥ 0.5: one consistent person. (`--sample` answers yes with probability P instead, like a random person from a crowd, but that makes every borderline cell a coin flip; 11% of sampled answers went against the model's own lean.) Decision players accept a guess only at P ≥ 0.9: right guesses all scored ≥ 0.95, while d1 accepted near-misses like "bridge" → "Golden Gate Bridge" at 0.56-0.94. They cost ~$0.005 per 200 games; DeepSeek remains the default player. Never use d1-ultra, Drex Max or Span-02 as a player, since they label the matrix.
 
 Adding d1-ultra to the matrix helped every player on dev300 (within 20 moves: DeepSeek 94% → 97%, greedy d1 66% → 76%, greedy pplx-decider 78% → 89%). The shipped calibration also includes greedy d1 training games. That makes the engine slightly more cautious, which helps noisier players (d1 76% → 83%) and leaves DeepSeek unchanged within noise.
 
-Final, on `final300` with the shipped build:
+Final, on `final300` with the round-3 build:
 
 | Player | Wins | Within 20 | Median / mean moves | First guess right |
 |---|---|---|---|---|
 | DeepSeek-V4.1-Flash (chat) | 99.7% | 94% | 12 / 13.2 | 91% |
 | perplexity/pplx-decider-v1.2 (unrelated to Liquid) | 100% | 95% | 13 / 13.6 | 72% |
 | liquid/d1 | 97% | 88% | 13 / 14.4 | 63% | Remaining slow games mostly have two or three of those early (e.g. players saying an ashtray isn't "hollow or empty inside"), on cells both labelers agreed on.
+
+**Players.** Claude Haiku 5.5 (OpenRouter, the user's own key) labeled none of the matrix, so unlike a DeepSeek player it isn't graded against its own model's labels. At its default (medium) effort it was a careless player: 87% wins on final300, and the other players sided with DeepSeek on 191 of 260 cells where the two disagreed (a tent "not related to camping", a crib "not furniture"). At high effort (`--effort high`, now the default for Claude players) it agrees with DeepSeek on 95% of shared cells, more than any other pair of players, and where the two still disagree the others side with Haiku 26 to 19. It costs ~$0.12 per 100 games. Its numbers run a little below DeepSeek's (fewer games within 20) for the honest reason that DeepSeek players agree with the DeepSeek-labeled matrix.
+
+**After the October 2026 audit** (2000 objects, 388 questions; new cells labeled by d1-ultra alone; calibration refit with the `train_v5` Haiku games). Same targets and players before and after, on the 271 `final300` targets still in the list:
+
+| Player, build | Wins | Within 20 | Median / mean moves | First guess right |
+|---|---|---|---|---|
+| Haiku 5.5, round 3 (1835 objects) | 98.2% | 86.3% | 13 / 14.6 | 72.7% |
+| **Haiku 5.5, after the audit (2000)** | **98.2%** | **88.2%** | **13 / 15.0** | **76.4%** |
+| pplx-decider, round 3 | 98.9% | 94.5% | 13 / 13.5 | 73.1% |
+| **pplx-decider, after the audit** | **100%** | **95.2%** | **13 / 13.7** | **74.9%** |
+
+And on `new200`, objects added in the audit and never trained on: Haiku 5.5 98% wins, 82% within 20, 73% first guess right; pplx-decider 100%, 94.5%, 79.5%. New objects are a little harder for Haiku. Two of its four losses there are telling: "tree" (the engine kept guessing oak, maple, willow and palm tree first, the generic-vs-specific problem) and "magician" (guessed "judge"; people are a new category). Accepted near-misses fell (final300, pplx: 3 to 0), largely because the audit removed the twins they landed on (dining table, throw blanket, latex glove).
+
+**Decision-model players, October 2026.** OpenRouter now lists decision models with `/api/v1/models?output_modalities=decisions`. Every one that answers yes/no ("noul") questions was played on 260 `dev300` targets with the 388-question build (jev-1.14 is still the newest jev):
+
+| Player | Wins | Within 20 | First guess right | Contradicts the matrix | Cost / 260 games |
+|---|---|---|---|---|---|
+| perplexity/pplx-decider-v1.2 | 100% | 93% | 79% | 3.7% | $0.009 |
+| nace-ai/drex-max (now a labeler) | 100% | 93% | 79% | 3.3% | $0.027 |
+| liquid/d1.1 (same family as the labeler) | 99% | 93% | 77% | 3.8% | $0.005 |
+| typesafe/jev-1.14 | 99% | 90% | 70% | 4.5% | $0.052 |
+| openai/gpt-6-luna-decisions | 100% | 88% | 65% | 5.2% | $0.076 |
+| inception/mercury-decide | 98% | 88% | 75% | 4.3% | $0.007 |
+| Claude Haiku 5.5, high effort (chat) | 97% | 87% | 77% | 4.2% | $0.32 |
+| nace-ai/drex-v2.0 | 99% | 86% | 74% | 4.8% | $0.012 |
+| respan/span-02 (now a labeler) | 95% | 86% | 67% | 5.3% | $0.005 |
+| liquid/d1 | 98% | 85% | 65% | 6.2% | $0.005 |
+| cloudflare/clef | 98% | 84% | 76% | 4.6% | $0.041 |
+| cloudflare/clef-omni | 99% | 82% | 67% | 5.5% | $0.112 |
+| cloudflare/clef-flash | 97% | 74% | 63% | 7.1% | $0.019 |
+| nace-ai/drex-v1.5 | 97% | 70% | 54% | 8.3% | $0.010 |
+| jaredpalmer/kev-4b | 86% | 48% | 43% | 10.4% | $0.012 |
+| upstage/solar-decide | 98% | 76% | 65% | 7.0% | $0.095 |
+| upstage/solar-decide-flash | 83% | 48% | 37% | 13.6% | $0.128 |
+| perplexity/pplx-decider-flash-v1.2 | 49% | 35% | 51% | 9.5% | $0.009 |
+
+The free Baseten models hit OpenRouter's 1,000-requests-a-day limit for free models after ~35 games: baseten/mammoth-1 won all 34 it finished, 97% within 20, contradicting only 1.6% of cells (promising, but too few games to rank); baseten/elephant-1 won 94%, 89% within 20. span-02 accepted 13 wrong guesses; pplx-decider-flash turned down the right one 121 times (it rarely reaches the 0.9 acceptance bar). scaledown/classify-1 hedges every answer near 0.5 and couldn't play. microsoft-decision-1 is refused on this account ("Azure BYOK keys are not supported for Decisions endpoints"). Together's tev1 wasn't tried (this project doesn't use Together).
+
+**Where slow games come from.** Of the 50 games that took more than 20 moves on the 414-question build (pplx-decider and Drex Max, dev and training-split targets), every one had contradicted cells: 2.5 per slow game against 0.26 per fast one, and none was slow for want of a good question. Most are cells several independent players contradict the same way (a golf tee "made of wood" at 0.93, a canoe not "used by one person at a time", a turkey leg "a body part", a purse not "worn on the upper body"); a few questions are read more broadly by players than by the labeler ("is it a vegetable?" for olives and avocados, contradicted 21% of the time; "would you find it at a school?" for sweaters). Raising the engine's noise floor (`NOISE_EPS` 0.01 → 0.02 / 0.03) makes it guess later and more often right (first guess right 80% → 81% / 84% for pplx-decider, 78% → 84% / 86% for Drex Max) but doesn't move within-20 consistently (93.1% → 92.7% / 91.9%; 93.1% → 95.0% / 93.8%), so it stays at 0.01. The lever left is cell-level: second opinions on the cells games actually ask, which bought +8 to +11 points within 20 the first time (*How the matrix was built*), and none of the cells added in the audit have one.
+
+**Decision-model second opinions, October 2026.** Drex Max and Span-02 labeled the asked cells (*How the matrix was built*, item 5), so neither plays any more. The four players that label nothing were run on the held-out targets (final300's 271 survivors plus new200) before and after. Calibration, engine and targets were the same, so only the cells changed:
+
+| Player | Within 20 moves | First guess right | Mean moves (wins) | Wins | Contradicted cells |
+|---|---|---|---|---|---|
+| Claude Haiku 5.5, high effort | 84.1% → **89.0%** | 77.5% → 82.4% | 15.2 → 14.8 | 98.9% → 98.9% | 4.2% → 3.1% |
+| typesafe/jev-1.14 | 86.0% → **89.6%** | 68.2% → 74.1% | 15.1 → 14.5 | 98.3% → 98.5% | 5.8% → 4.4% |
+| openai/gpt-6-luna-decisions | 86.2% → **89.6%** | 66.5% → 72.6% | 15.2 → 14.7 | 99.2% → 99.2% | 5.4% → 4.6% |
+| liquid/d1.1 (same family as d1-ultra) | 92.8% → **97.0%** | 69.2% → 78.3% | 14.1 → 13.6 | 99.8% → 100% | 4.3% → 3.1% |
+
+Per target, games that moved into "within 20" against those that fell out: Haiku 50 / 27, jev 32 / 15, Luna 31 / 15, d1.1 28 / 8 (sign tests p = 0.001-0.026 for each player alone). New objects gained as much as old ones (Haiku new200 82% → 86%, Luna 83% → 87.5%, d1.1 94% → 98.5%). Runs: `eval_runs/q414_eval471_*.jsonl` (before) and `so_eval471_*.jsonl` (after).
+

@@ -2,15 +2,16 @@
 
 If data/calibration.json exists (tools/calibrate.py), each cell is mapped to the
 calibrated probability that a player says yes (using its second opinion from
-data/second_opinions.csv and its d1-ultra estimate from data/d1_ultra.csv, where
-present) before quantizing; pass --raw to skip that.
+data/second_opinions.csv and its decision-model estimates - d1-ultra, and Drex Max
+and Span-02 where games ask the cell - where present) before quantizing; pass --raw
+to skip that.
 """
 
 import json
 import sys
 from pathlib import Path
 
-from calibrate import cell_probability, load_labels
+from calibrate import cell_bytes, cell_probability, load_labels
 
 
 def main():
@@ -32,10 +33,10 @@ def main():
     # Quantize to uint8. Calibrated cells stay within [1, 254] so no answer is ever impossible.
     rows = []
     for q_idx, q in enumerate(questions):
-        row = labels[q_idx]
+        row = [d if v is None else v for v, d in zip(labels[q_idx], decisions["d1"][q_idx])]
         if cal:
-            row = [min(max(round(255 * cell_probability(cal, q, v, t, d)), 1), 254)
-                   for v, t, d in zip(row, opinions[q_idx], decisions[q_idx])]
+            row = [min(max(round(255 * cell_probability(cal, q, v, t, cell_bytes(decisions, q_idx, o))), 1), 254)
+                   for o, (v, t) in enumerate(zip(labels[q_idx], opinions[q_idx]))]
         rows.append(row)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

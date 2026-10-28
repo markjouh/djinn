@@ -9,15 +9,20 @@ lot too ("Does it have fur or hair?" vs "Would a child play with it?").
 Each cell's feature is its logprob label v, or, if it has a thinking-mode second
 opinion t (data/second_opinions.csv), the average (v + t) / 2 - agreeing cells
 stay at the extremes and disputed ones land near 0.5. Two models are fit, one
-for cells with a second opinion and one ("plain") for cells without, plus a
-third ("d1") on Liquid's d1-ultra probability (data/d1_ultra.csv), each
+for cells with a second opinion and one ("plain") for cells without, plus one per decision model on its probability (the
+log-odds mean of its two reads of the cell, object order and question order):
+"d1" for Liquid's d1-ultra (data/d1_ultra.csv, d1_ultra_q.csv), which labels
+every cell, and "drex" / "span" for nace-ai's Drex Max and respan's Span-02,
+second opinions on the cells games actually ask (data/decisions.py --cells).
+Each is
 
     P(yes | feature x, question q) = lo_q + (hi_q - lo_q) * shape(x)
 
 where shape is a monotone curve over x (isotonic fit, scaled to [0, 1]) and
 lo_q / hi_q are the question's yes-rates on clear-no / clear-yes cells, shrunk
-toward the model's global rates. A cell's probability averages the DeepSeek and
-d1-ultra estimates in logit space: on held-out games that beat either alone
+toward the model's global rates. A cell's probability averages every estimate
+it has in logit space - DeepSeek's (none for cells blank in matrix.csv), d1-ultra's
+and any second opinions: on held-out games DeepSeek + d1-ultra beat either alone
 (log loss 0.142 vs 0.164 / 0.191). Writes data/calibration.json, which
 generate_header.py bakes into matrix.h.
 
@@ -36,6 +41,11 @@ ROOT = Path(__file__).resolve().parent.parent
 CLEAR_NO, CLEAR_YES = 5, 250   # feature bytes (p <= 0.02 / p >= 0.98)
 PRIOR = 30                     # pseudo-answers pulling each question toward the global rates
 SHAPE_BINS = 32
+DECIDERS = {  # calibration model: the CSVs holding its two reads (object order, question order)
+    "d1": ("d1_ultra.csv", "d1_ultra_q.csv"),
+    "drex": ("drex_max.csv", "drex_max_q.csv"),
+    "span": ("span_02.csv", "span_02_q.csv"),
+}
 
 
 def load_grid(path, objects, questions, parse):
@@ -57,19 +67,37 @@ def load_grid(path, objects, questions, parse):
 
 
 def load_labels():
-    """Objects, questions, and as [q][o] grids: logprob labels (bytes), second opinions
-    (0, 1 or None) and d1-ultra probabilities (bytes or None)."""
+    """Objects, questions, and as [q][o] grids: logprob labels (bytes or None), second
+    opinions (0, 1 or None) and, by DECIDERS name, decision-model probabilities (bytes or None)."""
     with open(ROOT / "data" / "matrix.csv") as f:
         reader = csv.reader(f)
         objects = next(reader)[1:]
         questions, labels = [], []
         for row in reader:
             questions.append(row[0])
-            labels.append([round(min(max(float(v), 0.0), 1.0) * 255) for v in row[1:]])
+            labels.append([None if v == "" else round(min(max(float(v), 0.0), 1.0) * 255) for v in row[1:]])
     opinions = load_grid(ROOT / "data" / "second_opinions.csv", objects, questions, int)
-    decisions = load_grid(ROOT / "data" / "d1_ultra.csv", objects, questions,
-                          lambda v: round(min(max(float(v), 0.0), 1.0) * 255))
-    return objects, questions, labels, opinions, decisions
+    return objects, questions, labels, opinions, {
+        name: decision_feature(files, objects, questions) for name, files in DECIDERS.items()}
+
+
+def decision_feature(files, objects, questions):
+    """A decision model's estimate of each cell as a byte: the mean in log-odds of its two reads,
+    object order and question order, or whichever exists (None where neither does)."""
+    reads = [load_grid(ROOT / "data" / name, objects, questions, float) for name in files]
+
+    def logit(p):
+        p = min(max(p, 1e-4), 1 - 1e-4)
+        return math.log(p / (1 - p))
+
+    grid = []
+    for rows in zip(*reads):
+        out = []
+        for ps in zip(*rows):
+            ps = [p for p in ps if p is not None]
+            out.append(round(255 / (1 + math.exp(-sum(map(logit, ps)) / len(ps)))) if ps else None)
+        grid.append(out)
+    return grid
 
 
 def feature(v, t):
@@ -82,19 +110,23 @@ def model_probability(model, question, x):
     return c["lo"] + (c["hi"] - c["lo"]) * model["shape"][x]
 
 
-def cell_probability(cal, question, v, t, d=None):
-    """Calibrated P(a player says yes) for a cell with label byte v, second opinion t
-    and d1-ultra byte d."""
-    p = model_probability(cal["plain" if t is None else "checked"], question, feature(v, t))
-    if d is None or "d1" not in cal:
-        return p
-    p2 = model_probability(cal["d1"], question, d)
+def cell_bytes(decisions, q, o):
+    """The decision-model bytes of one cell, by name, from load_labels' grids."""
+    return {name: grid[q][o] for name, grid in decisions.items()}
 
-    def logit(x):  # d1-ultra's extremes fit to exactly 0 or 1 on the data we have
+
+def cell_probability(cal, question, v, t, d):
+    """Calibrated P(a player says yes) for a cell with label byte v (None if DeepSeek
+    never labeled it), second opinion t and decision-model bytes d ({name: byte or None}):
+    the mean in log-odds of every estimate the cell has."""
+    estimates = [] if v is None else [model_probability(cal["plain" if t is None else "checked"], question, feature(v, t))]
+    estimates += [model_probability(cal[name], question, x) for name, x in d.items() if x is not None and name in cal]
+
+    def logit(x):  # decision models' extremes fit to exactly 0 or 1 on the data we have
         x = min(max(x, 0.002), 0.998)
         return math.log(x / (1 - x))
 
-    return 1 / (1 + math.exp(-(logit(p) + logit(p2)) / 2))
+    return 1 / (1 + math.exp(-sum(map(logit, estimates)) / len(estimates)))
 
 
 def isotonic(ys, ws):
@@ -158,7 +190,7 @@ def main():
 
     objects, questions, labels, opinions, decisions = load_labels()
     index, row_of = {o: i for i, o in enumerate(objects)}, {q: i for i, q in enumerate(questions)}
-    plain, checked, d1 = [], [], []
+    plain, checked, decided = [], [], {name: [] for name in decisions}
     for run in args.runs:
         for line in run.read_text().splitlines():
             game = json.loads(line)
@@ -169,15 +201,16 @@ def main():
                 if e["type"] == "q" and e["text"] in row_of and e["answer"] in ("y", "n"):
                     q = row_of[e["text"]]
                     v, t, y = labels[q][o], opinions[q][o], e["answer"] == "y"
-                    plain.append((e["text"], v, y))  # what the cell would say without a second opinion
-                    if t is not None:
+                    if v is not None:
+                        plain.append((e["text"], v, y))  # what the cell would say without a second opinion
+                    if v is not None and t is not None:
                         checked.append((e["text"], feature(v, t), y))
-                    if decisions[q][o] is not None:
-                        d1.append((e["text"], decisions[q][o], y))
+                    for name, x in cell_bytes(decisions, q, o).items():
+                        if x is not None:
+                            decided[name].append((e["text"], x, y))
 
     cal = {"plain": fit(plain, questions), "checked": fit(checked, questions)}
-    if d1:
-        cal["d1"] = fit(d1, questions)
+    cal.update({name: fit(rows, questions) for name, rows in decided.items() if rows})
     args.out.write_text(json.dumps(cal, indent=1))
     for name, m in cal.items():
         print(f"{name:<8} {m['answers']:6} answers: clear-no cells said yes {m['lo']:.3f}, clear-yes cells said yes {m['hi']:.3f}; "

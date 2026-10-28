@@ -21,7 +21,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from calibrate import cell_probability, load_labels
+from calibrate import cell_bytes, cell_probability, load_labels
 from eval_asker import GAME_OVER, Device, build_host
 
 
@@ -40,9 +40,10 @@ def play(binary, objects, q_index, grid, opinions, decisions, target, flip, seed
                 q = re.findall(r"^Q\d+: (.*)$", screen, re.M)[-1].strip()
                 v = grid[q_index[q]][t]
                 if cal:  # answer the way logged players do for a cell like this
-                    answer = rng.random() < cell_probability(cal, q, v, opinions[q_index[q]][t], decisions[q_index[q]][t])
+                    answer = rng.random() < cell_probability(cal, q, v, opinions[q_index[q]][t],
+                                                             cell_bytes(decisions, q_index[q], t))
                 else:
-                    answer = rng.random() < v / 255
+                    answer = rng.random() < (decisions["d1"][q_index[q]][t] if v is None else v) / 255
                 answer ^= rng.random() < flip
                 questions.append(q)
             device.send("y" if answer else "n")
