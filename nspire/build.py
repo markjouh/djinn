@@ -68,7 +68,11 @@ walk("")
     return book
 
 
-def main():
+def quantize():
+    """The engine's P(yes) for every cell on len(ALPHABET) levels evenly spaced in log-odds.
+
+    Returns the objects, the questions, each level's P(yes), one string of level characters per
+    object, and the worst quantization error in log-odds. web/build.py uses it too."""
     objects, questions, rows, eps = load_engine_matrix()
     prob = [eps + (1 - 2 * eps) * v / 255 for v in range(256)]
     used = sorted({v for row in rows for v in row})
@@ -77,6 +81,12 @@ def main():
     levels = [1 / (1 + math.exp(-(lo + (hi - lo) * k / steps))) for k in range(len(ALPHABET))]
     code = {v: round((logit(prob[v]) - lo) / (hi - lo) * steps) for v in used}
     cols = ["".join(ALPHABET[code[rows[q][o]]] for q in range(len(questions))) for o in range(len(objects))]
+    worst = max(abs(logit(levels[code[v]]) - logit(prob[v])) for v in used)
+    return objects, questions, levels, cols, worst
+
+
+def main():
+    objects, questions, levels, cols, worst = quantize()
 
     def data(book):
         return "\n".join([
@@ -93,7 +103,6 @@ def main():
     OUT.write_text(program(data({})))
     book = opening_book(OUT)
     OUT.write_text(program(data(book)))
-    worst = max(abs(logit(levels[code[v]]) - logit(prob[v])) for v in used)
     print(f"wrote {OUT} ({OUT.stat().st_size // 1024} KB): {len(objects)} objects, {len(questions)} questions, "
           f"{len(book)} book entries, worst quantization error {worst:.3f} in log-odds; "
           f"first question: {questions[book[''] - 1]}")

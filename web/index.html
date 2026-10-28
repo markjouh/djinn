@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Djinn</title>
+<meta name="description" content="Think of any thing at all. The djinn will guess it in about a dozen yes/no questions.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='4' width='26' height='25' rx='10' fill='%231185fe' transform='rotate(-8 16 16)'/%3E%3Crect x='10' y='10' width='4' height='9' rx='2' fill='%23fff'/%3E%3Crect x='18' y='10' width='4' height='9' rx='2' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; }
+  body { display: grid; place-items: center; overflow: hidden; }
+  canvas {
+    display: block;
+    image-rendering: crisp-edges;
+    image-rendering: pixelated;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    outline: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="screen" width="636" height="424" aria-label="Djinn, a game of 20 questions. Press Y for yes, N for no, S to skip, U to undo."></canvas>
+<script src="data.js"></script>
+<script src="djinn.js"></script>
+</body>
+</html>

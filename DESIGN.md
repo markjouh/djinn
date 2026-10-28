@@ -133,6 +133,7 @@ Deep hierarchical clustering was considered but rejected -- hard boundaries don'
 - `tools/simulate.py` -- free, fast games: host firmware vs. a player that answers from the matrix with noise
 - `tools/eval_asker.py` -- real games: host firmware vs. DeepSeek players who know only their secret word
 - `nspire/` -- the same engine as a TI-Nspire CX II Lua program, with its build script and USB uploader (see `nspire/README.md`)
+- `web/` -- the calculator version as a static web page, pixel for pixel (see `web/README.md`)
 
 ## Evaluation
 
