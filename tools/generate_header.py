@@ -1,37 +1,41 @@
-"""Generate an 8-bit C header from matrix.csv for the Pico firmware."""
+"""Generate an 8-bit C header from matrix.csv for the Pico firmware.
 
-import csv
+If data/calibration.json exists (tools/calibrate.py), each cell is mapped to the
+calibrated probability that a player says yes (using its second opinion from
+data/second_opinions.csv and its d1-ultra estimate from data/d1_ultra.csv, where
+present) before quantizing; pass --raw to skip that.
+"""
+
+import json
 import sys
 from pathlib import Path
+
+from calibrate import cell_probability, load_labels
 
 
 def main():
     root = Path(__file__).parent.parent
-    csv_path = root / "data" / "matrix.csv"
     out_path = root / "firmware" / "matrix.h"
+    cal_path = root / "data" / "calibration.json"
 
-    if len(sys.argv) > 1:
-        out_path = Path(sys.argv[1])
+    args = sys.argv[1:]
+    raw = "--raw" in args
+    args = [a for a in args if a != "--raw"]
+    if args:
+        out_path = Path(args[0])
+    cal = None if raw or not cal_path.exists() else json.loads(cal_path.read_text())
 
-    with open(csv_path) as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        objects = header[1:]
-
-        questions = []
-        grid = []  # grid[q_idx][obj_idx] = float prob
-        for row in reader:
-            questions.append(row[0])
-            grid.append([float(v) for v in row[1:]])
-
+    objects, questions, labels, opinions, decisions = load_labels()
     num_objects = len(objects)
     num_questions = len(questions)
 
-    # Quantize to uint8: clamp to [0.05, 0.95], scale to [0, 255]
+    # Quantize to uint8. Calibrated cells stay within [1, 254] so no answer is ever impossible.
     rows = []
-    for q_idx in range(num_questions):
-        row = [round(min(max(grid[q_idx][obj_idx], 0.05), 0.95) * 255)
-               for obj_idx in range(num_objects)]
+    for q_idx, q in enumerate(questions):
+        row = labels[q_idx]
+        if cal:
+            row = [min(max(round(255 * cell_probability(cal, q, v, t, d)), 1), 254)
+                   for v, t, d in zip(row, opinions[q_idx], decisions[q_idx])]
         rows.append(row)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,19 +78,10 @@ def main():
         f.write("// Get probability for question `q`, object `obj` (0-255)\n")
         f.write("static inline uint8_t matrix_get(uint16_t q, uint16_t obj) {\n")
         f.write("    return matrix[q][obj];\n")
-        f.write("}\n\n")
-
-        # Scoring
-        f.write("// Score how well an answer matches stored probability\n")
-        f.write("// answer: 0=no, 1=yes\n")
-        f.write("// Returns: -128 (strong mismatch) to +127 (strong match)\n")
-        f.write("static inline int16_t matrix_score(uint16_t q, uint16_t obj, uint8_t answer) {\n")
-        f.write("    int16_t v = matrix[q][obj];\n")
-        f.write("    return answer ? (v - 128) : (128 - v);\n")
         f.write("}\n")
 
     total_bytes = num_questions * num_objects
-    print(f"{num_questions} questions x {num_objects} objects")
+    print(f"{num_questions} questions x {num_objects} objects{' (calibrated)' if cal else ''}")
     print(f"{total_bytes} bytes ({num_objects} bytes/row)")
     print(f"wrote {out_path}")
 

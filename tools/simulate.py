@@ -1,168 +1,97 @@
 #!/usr/bin/env python3
-"""DJINN game simulator — plays games in parallel using an LLM via OpenRouter."""
+"""Free, fast engine evaluation: the host-built firmware vs. a simulated player.
 
-import csv
+The simulated player answers from the matrix: by default yes with probability
+equal to the raw label, or with --calibration, the way logged players answer a
+cell like that (tools/calibrate.py). Answers are then flipped with probability
+--flip. It agrees with the matrix by construction, so it's an upper bound on
+real play - use it to compare engine settings, and tools/eval_asker.py to
+measure real (LLM) players. --asked-out lists the cells each target's games
+asked about, which is what data/matrix.py --cells / --think spend money on.
+
+    python3 tools/simulate.py --flip 0 --calibration data/calibration.json
+    python3 tools/simulate.py --flip 0.05 --calibration data/calibration.json --repeat 5 --asked-out asked.json
+    python3 tools/simulate.py -D GUESS_CONFIDENCE=0.5f      # engine overrides build their own binary
+"""
+
+import argparse
 import json
-import os
-import sys
 import random
-import urllib.request
-import urllib.error
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-MATRIX_CSV = os.path.join(os.path.dirname(__file__), "..", "data", "matrix.csv")
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-MODEL = "anthropic/claude-sonnet-4.6"
-
-MAX_QUESTIONS = 40
-GUESS_THRESHOLD = 3000
-SCORE_CUTOFF = 2000
+from calibrate import cell_probability, load_labels
+from eval_asker import GAME_OVER, Device, build_host
 
 
-def load_matrix(path):
-    with open(path) as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        objects = header[1:]
-        questions = []
-        grid = []
-        for row in reader:
-            questions.append(row[0])
-            grid.append([round(min(max(float(v), 0.05), 0.95) * 255) for v in row[1:]])
-    return objects, questions, grid
+def play(binary, objects, q_index, grid, opinions, decisions, target, flip, seed, cal=None):
+    rng = random.Random(seed)
+    t = objects.index(target)
+    device, guesses, questions = Device(binary), [], []
+    try:
+        screen = device.read()
+        while GAME_OVER not in screen:
+            guess = re.search(r"I think it's: (.*)\n", screen)
+            if guess:
+                guesses.append(guess.group(1))
+                answer = guess.group(1) == target
+            else:
+                q = re.findall(r"^Q\d+: (.*)$", screen, re.M)[-1].strip()
+                v = grid[q_index[q]][t]
+                if cal:  # answer the way logged players do for a cell like this
+                    answer = rng.random() < cell_probability(cal, q, v, opinions[q_index[q]][t], decisions[q_index[q]][t])
+                else:
+                    answer = rng.random() < v / 255
+                answer ^= rng.random() < flip
+                questions.append(q)
+            device.send("y" if answer else "n")
+            screen = device.read()
+    finally:
+        device.close()
+    won = re.search(r"Got it in (\d+) questions!", screen)
+    return {"won": bool(won), "moves": int(won.group(1)) if won else None,
+            "questions": questions, "guesses": guesses, "target": target}
 
 
-def ask_llm(api_key, obj, question):
-    """Ask the LLM a yes/no question about an object. Returns 'y' or 'n'."""
-    body = json.dumps({
-        "model": MODEL,
-        "max_tokens": 1,
-        "temperature": 0,
-        "messages": [
-            {"role": "user", "content":
-             f"You are thinking of: {obj}\n"
-             f"Answer this yes/no question with ONLY the letter y or n.\n"
-             f"{question}"}
-        ]
-    }).encode()
-
-    req = urllib.request.Request(OPENROUTER_URL, data=body, headers={
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    })
-
-    with urllib.request.urlopen(req) as resp:
-        data = json.loads(resp.read())
-
-    answer = data["choices"][0]["message"]["content"].strip().lower()
-    return "y" if answer.startswith("y") else "n"
-
-
-def play_game(api_key, objects, questions, grid, target_idx):
-    """Play one full game. Returns (target_name, guess_name, num_questions, rank)."""
-    n_obj = len(objects)
-    n_q = len(questions)
-    scores = [0] * n_obj
-    asked = [False] * n_q
-    target = objects[target_idx]
-    log = []
-
-    for round_num in range(MAX_QUESTIONS):
-        # Pick question (same logic as game.h)
-        best_score = max(scores)
-        cutoff = best_score - SCORE_CUTOFF
-
-        best_q, best_diff = 0, n_obj
-        for q in range(n_q):
-            if asked[q]:
-                continue
-            yes_count = 0
-            alive = 0
-            for o in range(n_obj):
-                if scores[o] < cutoff:
-                    continue
-                alive += 1
-                if grid[q][o] >= 128:
-                    yes_count += 1
-            diff = abs(yes_count - alive // 2)
-            if diff < best_diff:
-                best_diff = diff
-                best_q = q
-
-        # Ask the LLM
-        answer = ask_llm(api_key, target, questions[best_q])
-        ans_val = 1 if answer == "y" else 0
-
-        # Apply answer (same logic as game.h)
-        for o in range(n_obj):
-            v = grid[best_q][o]
-            scores[o] += (v - 128) if ans_val else (128 - v)
-        asked[best_q] = True
-
-        log.append(f"  Q{round_num+1}: {questions[best_q]} -> {answer}")
-
-        # Check if confident enough to guess
-        sorted_scores = sorted(scores, reverse=True)
-        gap = sorted_scores[0] - sorted_scores[1]
-        if gap >= GUESS_THRESHOLD:
-            break
-
-    guess_idx = scores.index(max(scores))
-    rank = sorted(scores, reverse=True).index(scores[target_idx]) + 1
-    num_q = sum(asked)
-
-    return target, objects[guess_idx], num_q, rank, log
+def summarize(results):
+    n = len(results)
+    wins = sorted(r["moves"] for r in results if r["won"])
+    first = sum(bool(r["guesses"]) and r["guesses"][0] == r["target"] for r in results)
+    wrong = sum(len(r["guesses"]) - r["won"] for r in results)
+    return (f"wins {len(wins) / n:.1%}  within 20 moves {sum(m <= 20 for m in wins) / n:.1%}  "
+            f"median moves {wins[len(wins) // 2] if wins else '-'}  first guess right {first / n:.1%}  "
+            f"wrong guesses/game {wrong / n:.2f}")
 
 
 def main():
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        print("Set OPENROUTER_API_KEY environment variable")
-        sys.exit(1)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--games", type=int, help="random sample of objects (default: all, once each)")
+    ap.add_argument("--flip", type=float, default=0.04, help="chance the player flips an answer")
+    ap.add_argument("--calibration", type=Path, help="answer like logged players (tools/calibrate.py output)")
+    ap.add_argument("-D", dest="defines", action="append", default=[], help="engine override, e.g. NOISE_EPS=0.05f")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--repeat", type=int, default=1, help="games per target (different noise)")
+    ap.add_argument("--asked-out", type=Path, help="write the [object, question] cells asked about each target")
+    args = ap.parse_args()
 
-    n_games = int(sys.argv[1]) if len(sys.argv) > 1 else 10
-    workers = int(sys.argv[2]) if len(sys.argv) > 2 else 5
-
-    print(f"Loading matrix from {MATRIX_CSV}...")
-    objects, questions, grid = load_matrix(MATRIX_CSV)
-    print(f"{len(questions)} questions x {len(objects)} objects")
-
-    targets = random.sample(range(len(objects)), min(n_games, len(objects)))
-
-    print(f"\nPlaying {len(targets)} games ({workers} parallel)...\n")
-
-    correct = 0
-    top5 = 0
-    results = []
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(play_game, api_key, objects, questions, grid, t): t
-            for t in targets
-        }
-        for i, future in enumerate(as_completed(futures)):
-            target, guess, num_q, rank, log = future.result()
-            hit = "OK" if target == guess else f"MISS (rank #{rank})"
-            results.append((target, guess, num_q, rank))
-            if target == guess:
-                correct += 1
-            if rank <= 5:
-                top5 += 1
-
-            print(f"[{i+1}/{len(targets)}] {target} -> {guess} ({num_q}q) {hit}")
-            if target != guess:
-                for line in log:
-                    print(line)
-                print()
-
-    n = len(results)
-    print(f"\n{'='*40}")
-    print(f"Results: {correct}/{n} correct ({100*correct/n:.0f}%)")
-    print(f"Top 5:   {top5}/{n} ({100*top5/n:.0f}%)")
-    avg_rank = sum(r[3] for r in results) / n
-    print(f"Avg rank: {avg_rank:.1f}")
-    avg_q = sum(r[2] for r in results) / n
-    print(f"Avg questions: {avg_q:.1f}")
+    objects, questions, grid, opinions, decisions = load_labels()
+    q_index = {q: i for i, q in enumerate(questions)}
+    targets = random.Random(args.seed).sample(objects, args.games) if args.games else objects
+    targets = [t for t in targets for _ in range(args.repeat)]
+    binary = build_host(args.defines)
+    cal = json.loads(args.calibration.read_text()) if args.calibration else None
+    with ThreadPoolExecutor(args.workers) as pool:
+        results = list(pool.map(
+            lambda it: play(binary, objects, q_index, grid, opinions, decisions, it[1], args.flip, args.seed * 100003 + it[0], cal),
+            enumerate(targets)))
+    player = "calibrated player" if cal else f"flip {args.flip}"
+    print(f"{len(results)} games, {player}, {' '.join(args.defines) or 'defaults'}: {summarize(results)}")
+    if args.asked_out:
+        cells = sorted({(r["target"], q) for r in results for q in r["questions"]})
+        args.asked_out.write_text(json.dumps(cells))
+        print(f"wrote {len(cells)} asked cells to {args.asked_out}")
 
 
 if __name__ == "__main__":

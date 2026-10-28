@@ -1,0 +1,8 @@
+[package]
+name = "nspire-put"
+version = "0.1.0"
+edition = "2018"
+
+[dependencies]
+libnspire = "0.2.2"
+rusb = "0.6.4"

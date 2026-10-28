@@ -8,3 +8,6 @@ __pycache__/
 .claude/
 .env
 .env.*
+tools/host/build/
+nspire/build/
+nspire/upload/target/
